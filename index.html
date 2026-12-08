@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=19 / kagicho-v19。 -->
+<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=20 / kagicho-v20。 -->
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
@@ -11,7 +11,7 @@
   <meta name="description" content="ローカル優先の軽量パスワード管理PWA">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=8">
+  <link rel="stylesheet" href="styles.css?v=9">
   <title>鍵帳</title>
 </head>
 <body>
@@ -42,7 +42,10 @@
           <h2 id="resultTitle">すべて</h2>
           <p id="resultCount">0件</p>
         </div>
-        <span id="syncStatus" class="status status-local">● ローカル</span>
+        <span class="heading-actions">
+          <button id="bulkLaterButton" type="button" class="bulk-button" hidden></button>
+          <span id="syncStatus" class="status status-local">● ローカル</span>
+        </span>
       </section>
 
       <section id="emptyState" class="empty-state" hidden>
@@ -64,7 +67,7 @@
           <p class="eyebrow">VAULT ITEM</p>
           <h2 id="editorTitle">新規登録</h2>
         </div>
-        <button class="icon-button" value="cancel" type="submit" aria-label="閉じる">×</button>
+        <button class="icon-button" value="cancel" type="submit" formnovalidate aria-label="閉じる">×</button>
       </div>
       <input id="recordId" type="hidden">
       <label>サービス名 <span class="required">必須</span>
@@ -105,7 +108,7 @@
       <details id="advancedFields">
         <summary>詳細</summary>
         <div class="details-grid">
-          <label>URL<input id="url" type="url" inputmode="url" autocomplete="url" placeholder="https://example.com"></label>
+          <label>URL<input id="url" type="text" inputmode="url" spellcheck="false" autocomplete="url" placeholder="https://example.com"></label>
           <label>カテゴリ<input id="category" list="categoryOptions" placeholder="その他"><datalist id="categoryOptions"></datalist></label>
           <label>タグ<input id="tags" placeholder="買い物, 配送"></label>
           <label>読み<input id="reading" placeholder="アマゾン"></label>
@@ -115,7 +118,7 @@
       <div class="sheet-actions">
         <button id="deleteButton" class="danger ghost" type="button" hidden>削除</button>
         <span class="spacer"></span>
-        <button class="ghost" value="cancel" type="submit">キャンセル</button>
+        <button class="ghost" value="cancel" type="submit" formnovalidate>キャンセル</button>
         <button id="saveButton" class="primary" value="default" type="submit">保存</button>
       </div>
     </form>
@@ -192,6 +195,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=19" type="module"></script>
+  <script src="app.js?v=20" type="module"></script>
 </body>
 </html>

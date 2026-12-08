@@ -29,7 +29,7 @@ const SERVICE_RULES = [
 ];
 
 const $ = id => document.getElementById(id);
-const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
+const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
 
 let db;
 let vaultKey = null;
@@ -39,6 +39,8 @@ let selectedCategory = '';
 let specialView = '';
 /** 使い回しになっている登録のID（一覧の印に使う）。render のたびに作り直す。 */
 let reusedIds = new Set();
+/** いま一覧に表示している登録（まとめて「後で変える」の対象）。render のたびに作り直す。 */
+let shownRecords = [];
 let lockTimer;
 let revealTimers = new Map();
 let saveQueue = Promise.resolve();
@@ -167,12 +169,27 @@ function render(){
   if(specialView==='reused')renderReusedGroups(visible,query);
   else if(specialView)renderFlagged(specialView,query);
   else{
-    const records=filteredRecords();records.forEach(record=>ui.credentialList.append(cardFor(record)));
+    const records=filteredRecords();shownRecords=records;records.forEach(record=>ui.credentialList.append(cardFor(record)));
     ui.resultTitle.textContent=selectedCategory|| (query?`「${query}」の結果`:'すべて');ui.resultCount.textContent=`${records.length}件`;
     ui.emptyState.hidden=records.length!==0;ui.emptyTitle.textContent=state.records.length?(query||selectedCategory?'見つかりませんでした':'表示できる項目がありません'):'まだ登録がありません';
     ui.emptyMessage.textContent=state.records.length?'検索語やカテゴリを変えてみてください。':'右下の＋から、最初のログイン情報を登録できます。';
   }
-  ui.clearSearch.hidden=!query;updateCategoryOptions();updateAccountUI();updateSyncStatus();
+  ui.clearSearch.hidden=!query;updateBulkLaterButton(query);updateCategoryOptions();updateAccountUI();updateSyncStatus();
+}
+/** 検索・カテゴリ・使い回し・漏えいで絞り込んでいるときだけ、表示中の登録をまとめて「後で変える」にするボタンを出す。 */
+function updateBulkLaterButton(query){
+  const narrowed=!!(query||selectedCategory||(specialView&&specialView!=='later'));
+  const targets=narrowed?shownRecords.filter(r=>!r.changeLater):[];
+  ui.bulkLaterButton.hidden=!targets.length;ui.bulkLaterButton.textContent=`表示中の${targets.length}件を「後で変える」に`;
+}
+async function bulkChangeLater(){
+  const targets=shownRecords.filter(r=>!r.changeLater);if(!targets.length)return;
+  const names=targets.slice(0,8).map(r=>`・${r.serviceName}${r.userId?`（${r.userId}）`:''}`).join('\n');
+  const more=targets.length>8?`\n…ほか${targets.length-8}件`:'';
+  if(!confirm(`次の${targets.length}件を「後で変える」にします。\n\n${names}${more}\n\nよろしいですか？`))return;
+  targets.forEach(r=>{r.changeLater=true;});
+  if(!await persistState()){targets.forEach(r=>{r.changeLater=false;});return;}
+  render();showToast(`${targets.length}件を「後で変える」にしました`);
 }
 /** 同じパスワードの登録をまとまりごとに表示する（「後で変える」印のものは除く）。検索語があれば、どれか1件が当たるまとまりだけを出す。 */
 function renderReusedGroups(groups,query){
@@ -181,7 +198,7 @@ function renderReusedGroups(groups,query){
     const heading=document.createElement('h3');heading.className='reuse-heading';heading.textContent=`同じパスワード・${group.total}件${group.later?`（うち${group.later}件は後で変える）`:''}`;
     ui.credentialList.append(heading);group.records.forEach(record=>ui.credentialList.append(cardFor(record)));
   }
-  const total=shown.reduce((n,g)=>n+g.records.length,0);
+  shownRecords=shown.flatMap(g=>g.records);const total=shownRecords.length;
   ui.resultTitle.textContent='使い回し';ui.resultCount.textContent=shown.length?`${shown.length}組・${total}件（漏えい・金融・通販から順に表示）`:'0件';
   ui.emptyState.hidden=shown.length!==0;
   ui.emptyTitle.textContent=groups.length?'見つかりませんでした':'使い回しはありません';
@@ -192,7 +209,7 @@ function renderFlagged(view,query){
   const match=view==='breached'?isBreached:r=>!!r.changeLater;
   const all=state.records.filter(match);
   const records=all.filter(r=>!query||scoreRecord(r,query)>0).sort(compareByPriority);
-  records.forEach(record=>ui.credentialList.append(cardFor(record)));
+  shownRecords=records;records.forEach(record=>ui.credentialList.append(cardFor(record)));
   ui.resultTitle.textContent=view==='breached'?'漏えい':'後で変える';
   ui.resultCount.textContent=view==='breached'?`${records.length}件（最優先で変えてください）`:`${records.length}件（次にログインしたときに変える）`;
   ui.emptyState.hidden=records.length!==0;
@@ -886,7 +903,7 @@ function bindEvents(){
   ui.editorForm.addEventListener('submit',event=>{event.preventDefault();if(event.submitter?.value==='cancel'){ui.editorDialog.close();return;}if(!ui.editorForm.reportValidity())return;saveEditor();});
   ui.deleteButton.onclick=deleteCurrent;ui.generatePassword.onclick=generatePassword;
   ui.password.addEventListener('input',updateReuseWarning);ui.genDigitsOnly.onchange=()=>{ui.genSymbols.disabled=ui.genDigitsOnly.checked;};
-  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
+  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
   ui.copyPreviousPassword.onclick=()=>{const r=currentEditorRecord();if(r?.previousPassword)copyValue(r,r.previousPassword,'変更前のパスワード',{secret:true});};
   ui.copyNewPassword.onclick=()=>{const r=currentEditorRecord();if(r?.password)copyValue(r,r.password,'新しいパスワード',{secret:true});};
   ui.url.addEventListener('blur',()=>{const guess=infer(ui.serviceName.value,ui.url.value);if(!ui.serviceName.value)ui.serviceName.value=guess.name;if(!ui.category.value)ui.category.value=guess.category;if(!ui.reading.value)ui.reading.value=guess.reading;if(!ui.tags.value)ui.tags.value=guess.tags.join(', ');});
