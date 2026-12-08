@@ -198,3 +198,72 @@ export async function checkPwnedPasswords(passwords, fetchRange, { concurrency =
   await Promise.all(Array.from({ length: Math.min(concurrency, prefixes.length) }, worker));
   return result;
 }
+
+/** URL かサービス名からホスト名を取り出す（小文字、先頭の www. は除く）。 */
+function hostFrom(record) {
+  for (const value of [record.url, record.serviceName]) {
+    if (!value) continue;
+    try {
+      const parsed = new URL(value.includes('://') ? value : `http://${value}`);
+      if (parsed.hostname && !/\s/.test(value.trim())) return parsed.hostname.toLowerCase().replace(/^www\./, '');
+    } catch { /* 次の候補へ */ }
+  }
+  return '';
+}
+
+/**
+ * 家庭内・社内の機器（ルーターなど）の登録か。プライベートIPアドレス、localhost、.local のホスト。
+ * インターネット側から直接は狙われないので、使い回し・漏えいの件数から外す。
+ */
+export function isLocalDevice(record) {
+  const host = hostFrom(record);
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.localhost')) return true;
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+}
+
+/** 重要とみなすカテゴリ。 */
+export const IMPORTANT_CATEGORIES = ['金融', '保険', '通販', 'ショッピング', '行政'];
+
+/**
+ * 重要とみなすサービス名・ホスト名の手がかり。
+ * メール（取られると他のサイトのパスワードを全部リセットされる）、中心になるアカウント、お金、行政。
+ */
+const IMPORTANT_PATTERNS = [
+  // メール・中心になるアカウント
+  /gmail|google|outlook|hotmail|live\.com|microsoft|apple|icloud|yahoo|docomo|au\.com|softbank|ymobile|nifty|biglobe|ocn\.ne|so-net|mail|メール|line\.me|dropbox|github/,
+  // お金
+  /bank|銀行|信金|信用金庫|証券|カード|card|paypal|paypay|pay\.|merpay|jcb|visa|mastercard|amex|saison|aeon|smbc|mufg|mizuho|resona|jp-bank|ゆうちょ|sbisec|monex|matsui|nomura|daiwa|rakuten-sec|kabu|ペイ/,
+  // 通販
+  /amazon|rakuten|楽天|mercari|メルカリ|shop|ショップ|通販|zozo|yodobashi|biccamera|ヨドバシ|ビックカメラ|yahoo-shopping/,
+  // 行政
+  /\.go\.jp|\.lg\.jp|マイナ|myna|e-tax|nenkin|年金/,
+];
+
+/** 重要な登録か（カテゴリ、またはサービス名・ホスト名で判定）。 */
+export function isImportant(record) {
+  if (IMPORTANT_CATEGORIES.includes(record.category)) return true;
+  const haystack = `${record.serviceName || ''} ${hostFrom(record)} ${record.url || ''}`.toLowerCase();
+  return IMPORTANT_PATTERNS.some(p => p.test(haystack));
+}
+
+/**
+ * 「重要なものだけ残す」の振り分け。使い回し・漏えいのある登録（機器と「後で変える」済みは除く）を、
+ * 重要なもの（keep）とそれ以外（later）に分ける。
+ * @template {{id?:any,password?:string,category?:string,serviceName?:string,url?:string,changeLater?:boolean,breach?:{count:number}|null}} T
+ * @param {T[]} records
+ * @returns {{keep:T[], later:T[], local:number}}
+ */
+export function planTriage(records) {
+  const online = records.filter(r => !isLocalDevice(r));
+  const reused = new Set(findReusedGroups(online).flat());
+  const problems = online.filter(r => !r.changeLater && (reused.has(r) || isBreached(r)));
+  return {
+    keep: problems.filter(isImportant).sort(compareByPriority),
+    later: problems.filter(r => !isImportant(r)),
+    local: records.length - online.length,
+  };
+}

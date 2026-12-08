@@ -5,7 +5,7 @@
 import { authenticateGoogle, googleConfigured, microsoftConfigured, getMicrosoftAccessToken, clearMicrosoftAccessToken } from './auth.js?v=13';
 import { cloudVersionOf, planSync, nextUploadRevision } from './sync-plan.js?v=13';
 import { readBrowserCsv, hostOf, planImport, toBrowserCsv } from './csv-import.js?v=16';
-import { generatePassword as makePassword, normalizeGeneratorOptions, findReusedGroups, isPreviousPasswordExpired, PREVIOUS_PASSWORD_DAYS, isBreached, compareByPriority, visibleReusedGroups, changePasswordUrl, checkPwnedPasswords } from './password-tools.js?v=18';
+import { generatePassword as makePassword, normalizeGeneratorOptions, findReusedGroups, isPreviousPasswordExpired, PREVIOUS_PASSWORD_DAYS, isBreached, compareByPriority, visibleReusedGroups, changePasswordUrl, checkPwnedPasswords, isLocalDevice, planTriage } from './password-tools.js?v=21';
 
 const DB_NAME = 'kagicho-vault';
 const DB_VERSION = 1;
@@ -29,7 +29,7 @@ const SERVICE_RULES = [
 ];
 
 const $ = id => document.getElementById(id);
-const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
+const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','triageButton','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
 
 let db;
 let vaultKey = null;
@@ -163,7 +163,7 @@ function filteredRecords(){
 
 function escapeHtml(value=''){const el=document.createElement('span');el.textContent=value;return el.innerHTML;}
 function render(){
-  const groups=findReusedGroups(state.records);reusedIds=new Set(groups.flat().map(x=>x.id));const visible=visibleReusedGroups(groups);
+  const groups=findReusedGroups(state.records.filter(r=>!isLocalDevice(r)));reusedIds=new Set(groups.flat().map(x=>x.id));const visible=visibleReusedGroups(groups);
   renderCategories(visible);ui.credentialList.replaceChildren();
   const query=ui.searchInput.value.trim();
   if(specialView==='reused')renderReusedGroups(visible,query);
@@ -177,19 +177,46 @@ function render(){
   ui.clearSearch.hidden=!query;updateBulkLaterButton(query);updateCategoryOptions();updateAccountUI();updateSyncStatus();
 }
 /** 検索・カテゴリ・使い回し・漏えいで絞り込んでいるときだけ、表示中の登録をまとめて「後で変える」にするボタンを出す。 */
+/** 漏えいとして数える登録か。機器（192.168 など）は外す。 */
+function isOnlineBreached(record){return isBreached(record)&&!isLocalDevice(record);}
+/**
+ * 絞り込んでいるときだけ、表示中の登録をまとめて「後で変える」にするボタンを出す。
+ * 「後で変える」の一覧では逆に、まとめて外すボタンにする（振り分けの間違いを戻すため）。
+ */
 function updateBulkLaterButton(query){
-  const narrowed=!!(query||selectedCategory||(specialView&&specialView!=='later'));
-  const targets=narrowed?shownRecords.filter(r=>!r.changeLater):[];
-  ui.bulkLaterButton.hidden=!targets.length;ui.bulkLaterButton.textContent=`表示中の${targets.length}件を「後で変える」に`;
+  if(specialView==='later'){
+    const targets=shownRecords.filter(r=>r.changeLater);
+    ui.bulkLaterButton.hidden=!targets.length;ui.bulkLaterButton.textContent=`表示中の${targets.length}件の「後で変える」を外す`;
+  }else{
+    const narrowed=!!(query||selectedCategory||specialView);
+    const targets=narrowed?shownRecords.filter(r=>!r.changeLater):[];
+    ui.bulkLaterButton.hidden=!targets.length;ui.bulkLaterButton.textContent=`表示中の${targets.length}件を「後で変える」に`;
+  }
+  const plan=specialView==='reused'||specialView==='breached'?planTriage(state.records):null;
+  ui.triageButton.hidden=!(plan&&plan.later.length);
+  if(plan)ui.triageButton.textContent=`重要なものだけ残す（${plan.later.length}件を後回し）`;
+}
+function listNames(records,limit=8){
+  const names=records.slice(0,limit).map(r=>`・${r.serviceName}${r.userId?`（${r.userId}）`:''}`).join('\n');
+  return records.length>limit?`${names}\n…ほか${records.length-limit}件`:names;
 }
 async function bulkChangeLater(){
-  const targets=shownRecords.filter(r=>!r.changeLater);if(!targets.length)return;
-  const names=targets.slice(0,8).map(r=>`・${r.serviceName}${r.userId?`（${r.userId}）`:''}`).join('\n');
-  const more=targets.length>8?`\n…ほか${targets.length-8}件`:'';
-  if(!confirm(`次の${targets.length}件を「後で変える」にします。\n\n${names}${more}\n\nよろしいですか？`))return;
-  targets.forEach(r=>{r.changeLater=true;});
-  if(!await persistState()){targets.forEach(r=>{r.changeLater=false;});return;}
-  render();showToast(`${targets.length}件を「後で変える」にしました`);
+  const unmark=specialView==='later';
+  const targets=shownRecords.filter(r=>unmark?r.changeLater:!r.changeLater);if(!targets.length)return;
+  if(!confirm(unmark?`次の${targets.length}件の「後で変える」を外します。\n\n${listNames(targets)}\n\nよろしいですか？`:`次の${targets.length}件を「後で変える」にします。\n\n${listNames(targets)}\n\nよろしいですか？`))return;
+  targets.forEach(r=>{r.changeLater=!unmark;});
+  if(!await persistState()){targets.forEach(r=>{r.changeLater=unmark;});return;}
+  render();showToast(unmark?`${targets.length}件の「後で変える」を外しました`:`${targets.length}件を「後で変える」にしました`);
+}
+/** 重要なもの（メール・中心アカウント・金融・通販・行政）だけを使い回し・漏えいの一覧に残し、それ以外をまとめて「後で変える」にする。 */
+async function triageImportant(){
+  const plan=planTriage(state.records);if(!plan.later.length){showToast('後回しにできる登録はありません');return;}
+  const message=`重要と判定した${plan.keep.length}件を残し、それ以外の${plan.later.length}件を「後で変える」にします。\n\n残すもの:\n${plan.keep.length?listNames(plan.keep,10):'（なし）'}\n\n重要なのに残っていないものは、あとで「後で変える」の一覧から検索して外せます。${plan.local?`\n機器の登録（192.168 など）${plan.local}件は、もともと件数に入れていません。`:''}\n\nよろしいですか？`;
+  if(!confirm(message))return;
+  plan.later.forEach(r=>{r.changeLater=true;});
+  if(!await persistState()){plan.later.forEach(r=>{r.changeLater=false;});return;}
+  specialView='reused';selectedCategory='';ui.searchInput.value='';render();
+  showToast(`${plan.later.length}件を後回しにしました。残りは${plan.keep.length}件です`,5000);
 }
 /** 同じパスワードの登録をまとまりごとに表示する（「後で変える」印のものは除く）。検索語があれば、どれか1件が当たるまとまりだけを出す。 */
 function renderReusedGroups(groups,query){
@@ -206,7 +233,7 @@ function renderReusedGroups(groups,query){
 }
 /** 漏えい・後で変える の一覧。優先順（漏えい→金融・通販→…）に並べる。 */
 function renderFlagged(view,query){
-  const match=view==='breached'?isBreached:r=>!!r.changeLater;
+  const match=view==='breached'?isOnlineBreached:r=>!!r.changeLater;
   const all=state.records.filter(match);
   const records=all.filter(r=>!query||scoreRecord(r,query)>0).sort(compareByPriority);
   shownRecords=records;records.forEach(record=>ui.credentialList.append(cardFor(record)));
@@ -228,7 +255,7 @@ function renderCategories(visibleGroups){
   const used=[...new Set(state.records.map(x=>x.category).filter(Boolean))];ui.categoryChips.replaceChildren();
   const all=document.createElement('button');all.className=`chip ${selectedCategory||specialView?'':'active'}`;all.textContent='すべて';all.onclick=()=>{selectedCategory='';specialView='';render();};ui.categoryChips.append(all);
   const special=[
-    ['breached','漏えい',state.records.filter(isBreached).length,'chip-danger'],
+    ['breached','漏えい',state.records.filter(isOnlineBreached).length,'chip-danger'],
     ['reused','使い回し',visibleGroups.reduce((n,g)=>n+g.records.length,0),'chip-warn'],
     ['later','後で変える',state.records.filter(r=>r.changeLater).length,'chip-later'],
   ];
@@ -242,14 +269,14 @@ function renderCategories(visibleGroups){
 /** カードに付ける印（漏えい・使い回し・後で変える）。 */
 function badgesFor(record){
   let html='';
-  if(isBreached(record))html+='<span class="reuse-badge breach-badge">漏えい</span>';
+  if(isOnlineBreached(record))html+='<span class="reuse-badge breach-badge">漏えい</span>';
   if(record.changeLater)html+='<span class="reuse-badge later-badge">後で変える</span>';
   else if(reusedIds.has(record.id))html+='<span class="reuse-badge">使い回し</span>';
   return html;
 }
 /** パスワードをコピーしたときに添える注意。 */
 function copyNoteFor(record){
-  if(isBreached(record))return '漏えいの記録があるパスワードです。ログインしたら変えてください';
+  if(isOnlineBreached(record))return '漏えいの記録があるパスワードです。ログインしたら変えてください';
   if(record.changeLater)return 'このサイトはまだ変えていません。ログインしたら変えてください';
   return '';
 }
@@ -903,7 +930,7 @@ function bindEvents(){
   ui.editorForm.addEventListener('submit',event=>{event.preventDefault();if(event.submitter?.value==='cancel'){ui.editorDialog.close();return;}if(!ui.editorForm.reportValidity())return;saveEditor();});
   ui.deleteButton.onclick=deleteCurrent;ui.generatePassword.onclick=generatePassword;
   ui.password.addEventListener('input',updateReuseWarning);ui.genDigitsOnly.onchange=()=>{ui.genSymbols.disabled=ui.genDigitsOnly.checked;};
-  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
+  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.triageButton.onclick=triageImportant;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
   ui.copyPreviousPassword.onclick=()=>{const r=currentEditorRecord();if(r?.previousPassword)copyValue(r,r.previousPassword,'変更前のパスワード',{secret:true});};
   ui.copyNewPassword.onclick=()=>{const r=currentEditorRecord();if(r?.password)copyValue(r,r.password,'新しいパスワード',{secret:true});};
   ui.url.addEventListener('blur',()=>{const guess=infer(ui.serviceName.value,ui.url.value);if(!ui.serviceName.value)ui.serviceName.value=guess.name;if(!ui.category.value)ui.category.value=guess.category;if(!ui.reading.value)ui.reading.value=guess.reading;if(!ui.tags.value)ui.tags.value=guess.tags.join(', ');});

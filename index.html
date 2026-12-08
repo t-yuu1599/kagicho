@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=20 / kagicho-v20。 -->
+<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=21 / kagicho-v21。 -->
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
@@ -11,7 +11,7 @@
   <meta name="description" content="ローカル優先の軽量パスワード管理PWA">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=9">
+  <link rel="stylesheet" href="styles.css?v=10">
   <title>鍵帳</title>
 </head>
 <body>
@@ -43,6 +43,7 @@
           <p id="resultCount">0件</p>
         </div>
         <span class="heading-actions">
+          <button id="triageButton" type="button" class="bulk-button triage-button" hidden></button>
           <button id="bulkLaterButton" type="button" class="bulk-button" hidden></button>
           <span id="syncStatus" class="status status-local">● ローカル</span>
         </span>
@@ -195,6 +196,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=20" type="module"></script>
+  <script src="app.js?v=21" type="module"></script>
 </body>
 </html>
