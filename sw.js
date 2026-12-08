@@ -2,8 +2,8 @@
  * 鍵帳PWAのService Worker。静的ファイルをCACHEの名前でキャッシュする。
  * アプリ本体の更新時はCACHE名と各?v=を同時に上げること。
  */
-const CACHE = 'kagicho-v18';
-const ASSETS = ['./','./index.html','./styles.css?v=7','./app.js?v=18','./csv-import.js?v=16','./password-tools.js?v=18','./sync-plan.js?v=13','./auth.js?v=13','./config.js?v=12','./auth/microsoft-redirect.html','./auth/microsoft-redirect.js','./manifest.webmanifest','./icons/icon.svg'];
+const CACHE = 'kagicho-v19';
+const ASSETS = ['./','./index.html','./styles.css?v=8','./app.js?v=19','./csv-import.js?v=16','./password-tools.js?v=18','./sync-plan.js?v=13','./auth.js?v=13','./config.js?v=12','./auth/microsoft-redirect.html','./auth/microsoft-redirect.js','./manifest.webmanifest','./icons/icon.svg'];
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim())));
 

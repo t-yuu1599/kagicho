@@ -238,7 +238,7 @@ function copyNoteFor(record){
 }
 function cardFor(record){
   const article=document.createElement('article');article.className='credential-card';article.dataset.id=record.id;
-  article.innerHTML=`<div class="card-top"><div class="service-avatar">${escapeHtml((record.serviceName||'?').slice(0,1).toUpperCase())}</div><div class="card-main"><h3 class="service-name">${escapeHtml(record.serviceName)}${badgesFor(record)}</h3><p class="user-id">${escapeHtml(record.userId)}</p></div><button class="favorite ${record.favorite?'active':''}" aria-label="お気に入り">★</button></div><div class="card-actions"><button data-copy="id">ID コピー</button><button data-copy="password"><span class="pw-label">PW コピー</span></button><button class="edit" aria-label="編集">•••</button></div>`;
+  article.innerHTML=`<div class="card-top"><div class="service-avatar">${escapeHtml((record.serviceName||'?').slice(0,1).toUpperCase())}</div><div class="card-main"><h3 class="service-name"><span class="name-text">${escapeHtml(record.serviceName)}</span>${badgesFor(record)}</h3><p class="user-id">${escapeHtml(record.userId)}</p></div><button class="favorite ${record.favorite?'active':''}" aria-label="お気に入り">★</button></div><div class="card-actions"><button data-copy="id">ID コピー</button><button data-copy="password"><span class="pw-label">PW コピー</span></button><button class="edit" aria-label="編集">•••</button></div>`;
   article.querySelector('.favorite').onclick=async()=>{record.favorite=!record.favorite;await persistState();render();};
   article.querySelector('[data-copy="id"]').onclick=()=>copyValue(record,record.userId,'ID');
   const pwButton=article.querySelector('[data-copy="password"]');pwButton.onclick=()=>copyValue(record,record.password,'パスワード',{secret:true,note:copyNoteFor(record)});
