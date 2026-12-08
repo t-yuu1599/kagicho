@@ -72,9 +72,24 @@ function categoryRank(category) {
   return i < 0 ? REUSE_PRIORITY_CATEGORIES.length : i;
 }
 
+/** 漏えいチェックで漏えいの記録が見つかった登録か。 */
+export function isBreached(record) {
+  return Number(record?.breach?.count) > 0;
+}
+
+/** 登録の優先順位（小さいほど先）。漏えいしたものを最優先、次にカテゴリ順。 */
+export function recordRank(record) {
+  return isBreached(record) ? -1 : categoryRank(record.category);
+}
+
+/** 優先順位で並べるための比較関数。 */
+export function compareByPriority(a, b) {
+  return recordRank(a) - recordRank(b) || String(a.serviceName || '').localeCompare(String(b.serviceName || ''), 'ja');
+}
+
 /**
  * 同じパスワードを使っている登録をまとめる。2件以上のまとまりだけを返す。
- * 並び順: 金融・通販などを含むまとまりが先、同じ優先度なら件数の多い順。まとまりの中も優先カテゴリ順。
+ * 並び順: 漏えいした登録を含むまとまりが最初、次に金融・通販などを含むまとまり、同じ優先度なら件数の多い順。まとまりの中も優先カテゴリ順。
  * @template {{password?:string,category?:string,serviceName?:string}} T
  * @param {T[]} records
  * @returns {T[][]}
@@ -86,9 +101,8 @@ export function findReusedGroups(records) {
     if (!byPassword.has(r.password)) byPassword.set(r.password, []);
     byPassword.get(r.password).push(r);
   }
-  const byRank = (a, b) => categoryRank(a.category) - categoryRank(b.category) || String(a.serviceName || '').localeCompare(String(b.serviceName || ''), 'ja');
-  const groups = [...byPassword.values()].filter(g => g.length > 1).map(g => [...g].sort(byRank));
-  const groupRank = g => Math.min(...g.map(r => categoryRank(r.category)));
+  const groups = [...byPassword.values()].filter(g => g.length > 1).map(g => [...g].sort(compareByPriority));
+  const groupRank = g => Math.min(...g.map(recordRank));
   return groups.sort((a, b) => groupRank(a) - groupRank(b) || b.length - a.length);
 }
 
@@ -102,4 +116,85 @@ export function isPreviousPasswordExpired(record, now = new Date()) {
   const changed = Date.parse(record.passwordChangedAt || '');
   if (!Number.isFinite(changed)) return true;
   return now.getTime() - changed >= PREVIOUS_PASSWORD_DAYS * 24 * 60 * 60 * 1000;
+}
+
+/**
+ * 使い回しの一覧に出すまとまり。「後で変える」印の登録は外し、印の無い登録が残らないまとまりは出さない。
+ * @template {{changeLater?:boolean}} T
+ * @param {T[][]} groups findReusedGroups の結果
+ * @returns {{records:T[], total:number, later:number}[]}
+ */
+export function visibleReusedGroups(groups) {
+  return groups
+    .map(g => ({ records: g.filter(r => !r.changeLater), total: g.length, later: g.filter(r => r.changeLater).length }))
+    .filter(g => g.records.length > 0);
+}
+
+/**
+ * パスワード変更ページのURL（/.well-known/change-password）。http(s) のURLが無ければ空文字。
+ * 対応していないサイトでは、サイト側でトップページなどに転送されるか、404になる。
+ * @param {string} url
+ */
+export function changePasswordUrl(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url.includes('://') ? url : `https://${url}`);
+    if (!/^https?:$/.test(parsed.protocol)) return '';
+    return `${parsed.origin}/.well-known/change-password`;
+  } catch { return ''; }
+}
+
+/** 文字列の SHA-1 を大文字の16進で返す（Have I Been Pwned の形式）。 */
+export async function sha1Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+/**
+ * Have I Been Pwned の range API の応答から、指定した後半35文字の出現回数を読む。無ければ0。
+ * 応答は「後半35文字:回数」の行。Add-Padding で付く回数0の行も同じ形式なので、そのまま扱える。
+ * @param {string} body
+ * @param {string} suffix
+ */
+export function parsePwnedRange(body, suffix) {
+  const target = suffix.toUpperCase();
+  for (const line of body.split(/\r?\n/)) {
+    const [s, count] = line.trim().split(':');
+    if (s && s.toUpperCase() === target) return Number(count) || 0;
+  }
+  return 0;
+}
+
+/**
+ * パスワードの一覧を k-匿名性の方式で調べる。外に送るのは SHA-1 の先頭5文字だけ。
+ * 同じ先頭5文字は1回だけ問い合わせる。
+ * @param {string[]} passwords
+ * @param {(prefix:string)=>Promise<string>} fetchRange 先頭5文字を受け取り、range API の応答本文を返す
+ * @param {{concurrency?:number,onProgress?:(done:number,total:number)=>void}} [options]
+ * @returns {Promise<Map<string,number>>} パスワード → 漏えいの記録の回数
+ */
+export async function checkPwnedPasswords(passwords, fetchRange, { concurrency = 4, onProgress } = {}) {
+  const unique = [...new Set(passwords.filter(Boolean))];
+  const hashes = new Map();
+  for (const pw of unique) hashes.set(pw, await sha1Hex(pw));
+  const byPrefix = new Map();
+  for (const [pw, hash] of hashes) {
+    const prefix = hash.slice(0, 5);
+    if (!byPrefix.has(prefix)) byPrefix.set(prefix, []);
+    byPrefix.get(prefix).push(pw);
+  }
+  const prefixes = [...byPrefix.keys()];
+  const result = new Map();
+  let next = 0, done = 0;
+  const worker = async () => {
+    while (next < prefixes.length) {
+      const prefix = prefixes[next++];
+      const body = await fetchRange(prefix);
+      for (const pw of byPrefix.get(prefix)) result.set(pw, parsePwnedRange(body, hashes.get(pw).slice(5)));
+      done++;
+      onProgress?.(done, prefixes.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, prefixes.length) }, worker));
+  return result;
 }
