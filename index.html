@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=15 / kagicho-v15。 -->
+<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=17 / kagicho-v17。 -->
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
@@ -11,7 +11,7 @@
   <meta name="description" content="ローカル優先の軽量パスワード管理PWA">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link rel="stylesheet" href="styles.css?v=6">
   <title>鍵帳</title>
 </head>
 <body>
@@ -79,6 +79,24 @@
           <button id="generatePassword" type="button">生成</button>
         </span>
       </label>
+      <p id="reuseWarning" class="field-note warn" hidden></p>
+      <div class="generator-options" aria-label="生成の条件">
+        <span class="generator-title">生成の条件</span>
+        <label>長さ<input id="genLength" type="number" min="4" max="64" value="20" inputmode="numeric"></label>
+        <label><input id="genSymbols" type="checkbox" checked>記号</label>
+        <label><input id="genDigitsOnly" type="checkbox">数字だけ</label>
+      </div>
+      <button id="changePasswordButton" type="button" class="secondary full-button" hidden>パスワードを変更（今の値は変更前として残す）</button>
+      <section id="previousPasswordPanel" class="previous-panel" hidden>
+        <strong>変更前のパスワードがあります</strong>
+        <small id="previousPasswordInfo"></small>
+        <div class="previous-actions">
+          <button id="copyPreviousPassword" type="button" class="secondary">変更前をコピー</button>
+          <button id="copyNewPassword" type="button" class="secondary">新しい方をコピー</button>
+          <button id="revertPassword" type="button" class="ghost">元に戻す</button>
+          <button id="clearPreviousPassword" type="button" class="danger ghost">変更前を消す</button>
+        </div>
+      </section>
       <details id="advancedFields">
         <summary>詳細</summary>
         <div class="details-grid">
@@ -106,6 +124,8 @@
       <div class="setting-row"><div><strong>復旧設定</strong><small id="recoveryStatusText">未設定（端末を失うと復元できません）</small></div><button id="recoveryButton" class="secondary">設定する</button></div>
       <div class="setting-row"><div><strong>暗号化バックアップ</strong><small>端末へ .enc ファイルを保存</small></div><button id="exportButton" class="secondary">書き出す</button></div>
       <div class="setting-row"><div><strong>バックアップを復元</strong><small>この端末の内容と置き換え</small></div><button id="importButton" class="secondary">読み込む</button><input id="importFile" type="file" accept=".enc,application/octet-stream" hidden></div>
+      <div class="setting-row"><div><strong>ブラウザから取り込む</strong><small>Chrome・Edge・Firefox・Safari で書き出した CSV を追加</small></div><button id="browserImportButton" class="secondary">CSVを選ぶ</button><input id="browserImportFile" type="file" accept=".csv,text/csv" hidden></div>
+      <div class="setting-row"><div><strong>ブラウザへ書き出す</strong><small>ブラウザに読み込める CSV（パスワードは平文）</small></div><button id="browserExportButton" class="secondary">書き出す</button></div>
       <div class="setting-row"><div><strong>Googleアカウント</strong><small id="googleAccountText">OAuth設定後に利用できます</small></div><button id="googleConnectButton" class="secondary">接続</button></div>
       <div class="setting-row"><div><strong>OneDrive</strong><small id="oneDriveAccountText">OAuth設定後に利用できます</small></div><button id="oneDriveConnectButton" class="secondary">接続</button></div>
       <p id="accountError" class="error-text"></p>
@@ -166,6 +186,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=15" type="module"></script>
+  <script src="app.js?v=17" type="module"></script>
 </body>
 </html>
