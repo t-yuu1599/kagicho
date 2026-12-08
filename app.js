@@ -29,7 +29,7 @@ const SERVICE_RULES = [
 ];
 
 const $ = id => document.getElementById(id);
-const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','triageButton','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
+const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','triageButton','togglePassword','previousPasswordValue','togglePreviousPassword','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
 
 let db;
 let vaultKey = null;
@@ -334,6 +334,7 @@ function openEditor(record=null){
   ui.editorForm.reset();ui.advancedFields.open=false;ui.recordId.value=record?.id||'';ui.editorTitle.textContent=record?'編集':'新規登録';ui.deleteButton.hidden=!record;
   for(const key of ['serviceName','userId','password','url','category','reading','memo'])ui[key].value=record?.[key]||'';
   ui.tags.value=(record?.tags||[]).join(', ');
+  setPasswordVisible(false);setPreviousVisible(false);
   setGeneratorOptions(record?.generatorOptions);ui.changePasswordButton.hidden=!record;updatePreviousPanel(record);updateReuseWarning();updateChangeLaterButton(record);updateChangePageButton();
   ui.editorDialog.showModal();setTimeout(()=>ui.serviceName.focus(),50);
 }
@@ -371,6 +372,18 @@ function updatePreviousPanel(record){
   const changed=new Date(record.passwordChangedAt||Date.now());
   const daysLeft=Math.max(0,Math.ceil(PREVIOUS_PASSWORD_DAYS-(Date.now()-changed.getTime())/86400000));
   ui.previousPasswordInfo.textContent=`${changed.getMonth()+1}月${changed.getDate()}日に変更・あと${daysLeft}日で自動で消えます。サイトで変更が済んだら消してください`;
+  setPreviousVisible(previousVisible);
+}
+/** 編集画面のパスワード欄の表示・非表示。開くたび・閉じるたびに非表示に戻す。 */
+function setPasswordVisible(visible){
+  ui.password.type=visible?'text':'password';ui.togglePassword.textContent=visible?'隠す':'表示';ui.togglePassword.setAttribute('aria-pressed',String(visible));
+}
+let previousVisible=false;
+/** 変更前のパスワードの表示・非表示。 */
+function setPreviousVisible(visible){
+  previousVisible=visible;const record=currentEditorRecord();
+  ui.previousPasswordValue.textContent=visible&&record?.previousPassword?record.previousPassword:'••••••••';
+  ui.togglePreviousPassword.textContent=visible?'隠す':'表示';ui.togglePreviousPassword.setAttribute('aria-pressed',String(visible));
 }
 /** 新しいパスワードを作ってすぐ保存し、今のパスワードは変更前として残す。サイトでの変更中に画面を閉じても失わないように、すぐ保存する。 */
 async function changePassword(){
@@ -416,7 +429,7 @@ async function deleteCurrent(){
   const id=ui.recordId.value;if(!id||!confirm('このログイン情報を削除しますか？'))return;state.records=state.records.filter(x=>x.id!==id);if(!await persistState())return;ui.editorDialog.close();render();showToast('削除しました');
 }
 function generatePassword(){
-  ui.password.value=makePassword(readGeneratorOptions());ui.password.type='text';setTimeout(()=>ui.password.type='password',2500);updateReuseWarning();showToast('パスワードを生成しました（保存で確定）');
+  ui.password.value=makePassword(readGeneratorOptions());setPasswordVisible(true);updateReuseWarning();showToast('パスワードを生成しました（保存で確定）');
 }
 function updateCategoryOptions(){ui.categoryOptions.innerHTML=state.categories.map(x=>`<option value="${escapeHtml(x)}">`).join('');}
 function updateSyncStatus(){
@@ -930,7 +943,7 @@ function bindEvents(){
   ui.editorForm.addEventListener('submit',event=>{event.preventDefault();if(event.submitter?.value==='cancel'){ui.editorDialog.close();return;}if(!ui.editorForm.reportValidity())return;saveEditor();});
   ui.deleteButton.onclick=deleteCurrent;ui.generatePassword.onclick=generatePassword;
   ui.password.addEventListener('input',updateReuseWarning);ui.genDigitsOnly.onchange=()=>{ui.genSymbols.disabled=ui.genDigitsOnly.checked;};
-  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.triageButton.onclick=triageImportant;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
+  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.togglePassword.onclick=()=>setPasswordVisible(ui.password.type==='password');ui.togglePreviousPassword.onclick=()=>setPreviousVisible(!previousVisible);ui.editorDialog.addEventListener('close',()=>{setPasswordVisible(false);setPreviousVisible(false);});ui.triageButton.onclick=triageImportant;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
   ui.copyPreviousPassword.onclick=()=>{const r=currentEditorRecord();if(r?.previousPassword)copyValue(r,r.previousPassword,'変更前のパスワード',{secret:true});};
   ui.copyNewPassword.onclick=()=>{const r=currentEditorRecord();if(r?.password)copyValue(r,r.password,'新しいパスワード',{secret:true});};
   ui.url.addEventListener('blur',()=>{const guess=infer(ui.serviceName.value,ui.url.value);if(!ui.serviceName.value)ui.serviceName.value=guess.name;if(!ui.category.value)ui.category.value=guess.category;if(!ui.reading.value)ui.reading.value=guess.reading;if(!ui.tags.value)ui.tags.value=guess.tags.join(', ');});
