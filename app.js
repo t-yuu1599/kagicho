@@ -2,7 +2,8 @@
  * 鍵帳のUI、IndexedDB、Vault暗号化、OneDrive同期。
  * OAuthの開始とトークン更新はauth.jsへ委譲する。
  */
-import { authenticateGoogle, googleConfigured, microsoftConfigured, getMicrosoftAccessToken, clearMicrosoftAccessToken } from './auth.js?v=12';
+import { authenticateGoogle, googleConfigured, microsoftConfigured, getMicrosoftAccessToken, clearMicrosoftAccessToken } from './auth.js?v=13';
+import { cloudVersionOf, planSync, nextUploadRevision } from './sync-plan.js?v=13';
 
 const DB_NAME = 'kagicho-vault';
 const DB_VERSION = 1;
@@ -38,8 +39,12 @@ let saveQueue = Promise.resolve();
 let currentGoogleUser = null;
 let syncInProgress = false;
 let syncProblem = '';
+// ロックのたびに増やす。同期の途中でロックされたら、その同期の結果を捨てるために使う。
+let lockGeneration = 0;
+// 最後にユーザーが操作した時刻。自動ロックはタイマーではなくこの経過時間で判定する。
+let lastActivityAt = Date.now();
 
-function freshState(){return {formatVersion:1,revision:0,updatedAt:new Date(0).toISOString(),deviceId:crypto.randomUUID(),records:[],categories:[...DEFAULT_CATEGORIES],settings:{lockMinutes:15,google:null,microsoft:null,deviceLabel:'',keyExchange:null},dirty:false};}
+function freshState(){return {formatVersion:1,revision:0,updatedAt:new Date(0).toISOString(),deviceId:crypto.randomUUID(),syncedVersion:null,records:[],categories:[...DEFAULT_CATEGORIES],settings:{lockMinutes:15,google:null,microsoft:null,deviceLabel:'',keyExchange:null},dirty:false};}
 function bytesToBase64(bytes){let s=''; for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(s);}
 function base64ToBytes(value){const s=atob(value), out=new Uint8Array(s.length); for(let i=0;i<s.length;i++)out[i]=s.charCodeAt(i); return out;}
 function request(req){return new Promise((resolve,reject)=>{req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
@@ -82,16 +87,30 @@ async function loadState(){
   ensureSettingsDefaults();
   state.categories=[...new Set([...DEFAULT_CATEGORIES,...(state.categories||[])])];
 }
+/**
+ * 暗号化保存を直列に実行する。キュー自体は失敗しても次の保存を止めないよう常に成功扱いに戻し、
+ * 失敗はこの保存の呼び出し元にだけ返す。
+ */
+function enqueueSave(snapshot){
+  const task=saveQueue.then(async()=>dbPut('vault',await encryptState(snapshot)));
+  saveQueue=task.catch(()=>{});
+  return task;
+}
+/** @returns {Promise<boolean>} 保存できたらtrue */
 async function persistState(markDirty=true){
   state.revision+=1;state.updatedAt=new Date().toISOString();state.dirty=markDirty;
   const snapshot=JSON.parse(JSON.stringify(state));
-  saveQueue=saveQueue.then(async()=>dbPut('vault',await encryptState(snapshot))).catch(error=>{console.error('Vault save failed',error);showToast('保存に失敗しました');});
-  await saveQueue;updateSyncStatus();
+  try{await enqueueSave(snapshot);return true;}
+  catch(error){console.error('Vault save failed',error);showToast('保存に失敗しました');return false;}
+  finally{updateSyncStatus();}
 }
 async function storeStateWithoutRevision(){
-  const snapshot=JSON.parse(JSON.stringify(state));
-  saveQueue=saveQueue.then(async()=>dbPut('vault',await encryptState(snapshot)));
-  await saveQueue;
+  await enqueueSave(JSON.parse(JSON.stringify(state)));
+}
+/** 使用回数はこの端末だけの記録。同期対象の変更(dirty)にしない。 */
+async function recordUsage(record){
+  record.useCount=(record.useCount||0)+1;
+  try{await storeStateWithoutRevision();}catch(error){console.error('Usage save failed',error);}
 }
 function encodePathSegment(value){return encodeURIComponent(value).replace(/%2F/gi,'_');}
 function detectDeviceLabel(){
@@ -161,14 +180,41 @@ function cardFor(record){
   article.innerHTML=`<div class="card-top"><div class="service-avatar">${escapeHtml((record.serviceName||'?').slice(0,1).toUpperCase())}</div><div class="card-main"><h3 class="service-name">${escapeHtml(record.serviceName)}</h3><p class="user-id">${escapeHtml(record.userId)}</p></div><button class="favorite ${record.favorite?'active':''}" aria-label="お気に入り">★</button></div><div class="card-actions"><button data-copy="id">ID コピー</button><button data-copy="password"><span class="pw-label">PW コピー</span></button><button class="edit" aria-label="編集">•••</button></div>`;
   article.querySelector('.favorite').onclick=async()=>{record.favorite=!record.favorite;await persistState();render();};
   article.querySelector('[data-copy="id"]').onclick=()=>copyValue(record,record.userId,'ID');
-  const pwButton=article.querySelector('[data-copy="password"]');pwButton.onclick=()=>copyValue(record,record.password,'パスワード');
+  const pwButton=article.querySelector('[data-copy="password"]');pwButton.onclick=()=>copyValue(record,record.password,'パスワード',{secret:true});
   let pressTimer;const reveal=()=>{pressTimer=setTimeout(()=>temporarilyReveal(record,pwButton),450);};const stop=()=>clearTimeout(pressTimer);pwButton.addEventListener('pointerdown',reveal);pwButton.addEventListener('pointerup',stop);pwButton.addEventListener('pointerleave',stop);
-  article.querySelector('.edit').onclick=()=>{record.useCount=(record.useCount||0)+1;persistState();openEditor(record);};return article;
+  article.querySelector('.edit').onclick=()=>{recordUsage(record);openEditor(record);};return article;
 }
-async function copyValue(record,value,label){
+async function copyValue(record,value,label,{secret=false}={}){
   try{await navigator.clipboard.writeText(value);}catch{const input=document.createElement('textarea');input.value=value;input.style.position='fixed';input.style.opacity='0';document.body.append(input);input.select();document.execCommand('copy');input.remove();}
-  record.useCount=(record.useCount||0)+1;await persistState();showToast(`${label}をコピーしました`);
+  if(secret)scheduleClipboardClear();else cancelClipboardClear();
+  await recordUsage(record);showToast(secret?`${label}をコピーしました（${CLIPBOARD_CLEAR_SECONDS}秒後に消去）`:`${label}をコピーしました`);
 }
+
+/*
+ * コピーしたパスワードの自動消去。ブラウザはページにフォーカスが無いとクリップボードへ書けないため、
+ * 期限にフォーカスが無ければ「消去待ち」にして、戻ってきたときに消す。
+ * ただし他のアプリで別の物をコピーしている可能性が高くなるので、コピーから一定時間を過ぎたら諦める。
+ * クリップボードの中身は読まない（読むには権限の確認が出るため）。
+ */
+const CLIPBOARD_CLEAR_SECONDS=30;
+const CLIPBOARD_PENDING_LIMIT_MS=5*60*1000;
+let clipboardClearTimer=null;
+let clipboardCopiedAt=0;
+let clipboardClearPending=false;
+function scheduleClipboardClear(){
+  clipboardCopiedAt=Date.now();clipboardClearPending=false;
+  clearTimeout(clipboardClearTimer);
+  clipboardClearTimer=setTimeout(clearClipboardNow,CLIPBOARD_CLEAR_SECONDS*1000);
+}
+function cancelClipboardClear(){clearTimeout(clipboardClearTimer);clipboardClearTimer=null;clipboardClearPending=false;}
+async function clearClipboardNow(){
+  clipboardClearTimer=null;
+  if(Date.now()-clipboardCopiedAt>CLIPBOARD_PENDING_LIMIT_MS){clipboardClearPending=false;return;}
+  if(!document.hasFocus()){clipboardClearPending=true;return;}
+  try{await navigator.clipboard.writeText('');clipboardClearPending=false;}
+  catch(error){console.warn('Clipboard clear failed',error);clipboardClearPending=true;}
+}
+function retryPendingClipboardClear(){if(clipboardClearPending)clearClipboardNow();}
 function temporarilyReveal(record,button){
   const label=button.querySelector('.pw-label');label.textContent=record.password;label.className='pw-label password-preview';clearTimeout(revealTimers.get(record.id));revealTimers.set(record.id,setTimeout(()=>{label.textContent='PW コピー';label.className='pw-label';},3000));
 }
@@ -187,11 +233,12 @@ function openEditor(record=null){
 async function saveEditor(){
   const now=new Date().toISOString(), id=ui.recordId.value;let record=id?state.records.find(x=>x.id===id):null;const inferred=infer(ui.serviceName.value,ui.url.value);
   const values={serviceName:ui.serviceName.value.trim()||inferred.name,userId:ui.userId.value.trim(),password:ui.password.value,url:ui.url.value.trim(),category:ui.category.value.trim()||inferred.category,tags:ui.tags.value.trim()?ui.tags.value.split(/[、,，]/).map(x=>x.trim()).filter(Boolean):inferred.tags,reading:ui.reading.value.trim()||inferred.reading,memo:ui.memo.value.trim(),updatedAt:now};
-  if(record)Object.assign(record,values);else state.records.push({id:crypto.randomUUID(),...values,favorite:false,useCount:0,createdAt:now});
-  if(values.category&&!state.categories.includes(values.category))state.categories.push(values.category);await persistState();ui.editorDialog.close();render();showToast('ローカルに保存しました');
+  // 新規は先にIDをフォームへ戻す。保存に失敗して再度押されても、同じレコードの更新になる
+  if(record)Object.assign(record,values);else{const newId=crypto.randomUUID();state.records.push({id:newId,...values,favorite:false,useCount:0,createdAt:now});ui.recordId.value=newId;}
+  if(values.category&&!state.categories.includes(values.category))state.categories.push(values.category);if(!await persistState())return;ui.editorDialog.close();render();showToast('ローカルに保存しました');
 }
 async function deleteCurrent(){
-  const id=ui.recordId.value;if(!id||!confirm('このログイン情報を削除しますか？'))return;state.records=state.records.filter(x=>x.id!==id);await persistState();ui.editorDialog.close();render();showToast('削除しました');
+  const id=ui.recordId.value;if(!id||!confirm('このログイン情報を削除しますか？'))return;state.records=state.records.filter(x=>x.id!==id);if(!await persistState())return;ui.editorDialog.close();render();showToast('削除しました');
 }
 function generatePassword(){
   const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*+-_';const values=crypto.getRandomValues(new Uint32Array(20));ui.password.value=Array.from(values,x=>alphabet[x%alphabet.length]).join('');ui.password.type='text';setTimeout(()=>ui.password.type='password',2500);showToast('パスワードを生成しました');
@@ -227,10 +274,26 @@ function isMicrosoftAuthError(error){
   return /expired|sign-in|popup|OAuth|token|AADSTS|未接続|Client ID|blocked|timed out|invalid_grant|認証が無効/i.test(msg);
 }
 
-function resetLockTimer(){
-  clearTimeout(lockTimer);if(!vaultKey)return;const minutes=Number(state.settings.lockMinutes);if(minutes>0)lockTimer=setTimeout(lockVault,minutes*60*1000);
+/**
+ * 自動ロックの期限は「最後の操作時刻 + 設定分」。バックグラウンドではタイマーが止まったり
+ * 遅れたりするため、タイマーは目安にとどめ、画面復帰や操作のたびに経過時間で判定し直す。
+ */
+function lockDeadline(){
+  const minutes=Number(state.settings.lockMinutes);
+  return minutes>0?lastActivityAt+minutes*60*1000:Infinity;
 }
-function lockVault(){vaultKey=null;clearMicrosoftAccessToken();state=freshState();clearTimeout(lockTimer);ui.settingsDialog.close();render();if(!ui.lockDialog.open)ui.lockDialog.showModal();}
+function scheduleLock(){
+  clearTimeout(lockTimer);if(!vaultKey)return;
+  const remaining=lockDeadline()-Date.now();
+  if(remaining<=0){lockVault();return;}
+  if(Number.isFinite(remaining))lockTimer=setTimeout(scheduleLock,Math.min(remaining,2**31-1));
+}
+function resetLockTimer(){lastActivityAt=Date.now();scheduleLock();}
+function onUserActivity(){
+  if(vaultKey&&Date.now()>=lockDeadline()){lockVault();return;}
+  resetLockTimer();
+}
+function lockVault(){if(clipboardClearTimer||clipboardClearPending){clearTimeout(clipboardClearTimer);clearClipboardNow();}lockGeneration+=1;vaultKey=null;clearMicrosoftAccessToken();state=freshState();clearTimeout(lockTimer);ui.settingsDialog.close();ui.editorDialog.close();render();if(!ui.lockDialog.open)ui.lockDialog.showModal();}
 async function unlockVault(){
   ui.unlockButton.disabled=true;try{await initializeKeys();await loadState();ui.lockDialog.close();render();resetLockTimer();showToast('ロックを解除しました');}catch(error){console.error('Unlock failed',error);showToast('ロック解除に失敗しました');}finally{ui.unlockButton.disabled=false;}
 }
@@ -279,6 +342,24 @@ async function unwrapVaultKeyWithRecoveryKey(recovery,keyText){
   if(!raw)throw new Error('リカバリーキーの形式が違います');
   const kek=await crypto.subtle.importKey('raw',raw,{name:'AES-KW',length:256},false,['wrapKey','unwrapKey']);
   return crypto.subtle.unwrapKey('raw',base64ToBytes(recovery.recoveryKey.wrappedKey),kek,'AES-KW',{name:'AES-GCM',length:256},true,['encrypt','decrypt']);
+}
+async function openRecoveryDialog(){
+  ui.recoveryError.textContent='';ui.masterPassword.value='';ui.masterPasswordConfirm.value='';ui.recoveryKeyDisplay.hidden=true;ui.recoveryKeySaved.checked=false;
+  await updateRecoveryUI();
+  if(ui.settingsDialog.open)ui.settingsDialog.close();
+  if(!ui.recoveryDialog.open)ui.recoveryDialog.showModal();
+}
+/**
+ * Vault鍵が別の鍵に入れ替わったときに呼ぶ。復旧設定は古い鍵をラップしているので、
+ * 残すと「使えない復旧手段」をバックアップに書き出してしまう。古いバックアップは
+ * ファイル内に自分の復旧設定を持っているため、ここで消しても復元には影響しない。
+ * @returns {Promise<boolean>} 解除した設定があればtrue
+ */
+async function clearStaleRecovery(){
+  const record=await getRecoveryRecord();
+  if(!record.master&&!record.recoveryKey)return false;
+  await dbPut('recovery',{master:null,recoveryKey:null});
+  return true;
 }
 async function updateRecoveryUI(){
   const record=await getRecoveryRecord();
@@ -336,6 +417,7 @@ async function confirmRestore(){
     }
     const restored=await decryptStateWith(candidateKey,pendingRestore.vault);
     if(!confirm(`${restored.records?.length||0}件のバックアップで現在の内容を置き換えますか？`))return;
+    lockGeneration+=1; // 鍵と中身を入れ替えるので、進行中の同期の結果は捨てる
     vaultKey=candidateKey;
     await writeWrappedVaultKeyForCurrentDevice(candidateKey);
     await dbPut('vault',pendingRestore.vault);
@@ -365,6 +447,7 @@ async function graphRequest(path,token,options={}){
     throw new Error(detail||'OneDriveへのアクセスが拒否されました (403)');
   }
   if(response.status===401)throw new Error('OneDriveの認証が無効です。再接続してください。');
+  if(response.status===409||response.status===412)throw new Error('別の端末が同時に同期しました。もう一度同期してください。');
   throw new Error(detail||`Microsoft Graph error ${response.status}`);
 }
 async function getOneDriveSession(interactive=false){
@@ -396,16 +479,26 @@ async function writeWrappedVaultKeyForCurrentDevice(nextVaultKey){
   const wrapped=await crypto.subtle.wrapKey('raw',nextVaultKey,deviceKey,'AES-KW');
   await dbPut('wrappedVaultKey',wrapped);
 }
+/**
+ * 公開鍵(SPKI, base64)から人が見比べられる確認コードを作る。
+ * 要求側と承認側がそれぞれ自分で計算するので、ファイルに書かれた値は信用しない。
+ */
+async function publicKeyFingerprint(spkiBase64){
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',base64ToBytes(spkiBase64)));
+  return Array.from(digest.slice(0,6),b=>b.toString(16).padStart(2,'0')).join('').toUpperCase().match(/.{4}/g).join('-');
+}
 async function createKeyExchangeRequest(token){
   const existing=state.settings.keyExchange;
-  if(existing?.requestId)return existing;
+  // 確認コードの無い古い要求は承認側で照合できないため、作り直す
+  if(existing?.requestId&&existing.fingerprint)return existing;
   const requestId=`req-${crypto.randomUUID()}`;
   const pair=await crypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);
   const publicKeySpki=bytesToBase64(new Uint8Array(await crypto.subtle.exportKey('spki',pair.publicKey)));
   const privateKeyPkcs8=bytesToBase64(new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey)));
   const requestPayload={requestId,requesterDeviceId:state.deviceId,requesterLabel:state.settings.deviceLabel||detectDeviceLabel(),requesterPublicKey:publicKeySpki,requestedAt:new Date().toISOString(),status:'pending'};
   await graphPutJson(`/me/drive/special/approot:/key-requests/${encodePathSegment(`${requestId}.json`)}:/content`,token,requestPayload);
-  await updateLocalStateMetadata(()=>{state.settings.keyExchange={requestId,privateKeyPkcs8,requestedAt:requestPayload.requestedAt};});
+  const fingerprint=await publicKeyFingerprint(publicKeySpki);
+  await updateLocalStateMetadata(()=>{state.settings.keyExchange={requestId,privateKeyPkcs8,fingerprint,requestedAt:requestPayload.requestedAt};});
   return state.settings.keyExchange;
 }
 async function tryConsumeKeyExchangeGrant(token,remote){
@@ -418,9 +511,10 @@ async function tryConsumeKeyExchangeGrant(token,remote){
   const nextVaultKey=await crypto.subtle.importKey('raw',rawKey,{name:'AES-GCM',length:256},true,['encrypt','decrypt']);
   vaultKey=nextVaultKey;
   await writeWrappedVaultKeyForCurrentDevice(nextVaultKey);
+  const recoveryCleared=await clearStaleRecovery();
   await updateLocalStateMetadata(()=>{state.settings.keyExchange=null;});
   if(remote)await applyCloudVault(remote);
-  return true;
+  return {recoveryCleared};
 }
 async function approveKeyExchangeRequest(requestFileName,token){
   const requestData=await graphGetJson(`/me/drive/special/approot:/key-requests/${encodePathSegment(requestFileName)}:/content`,token);
@@ -428,7 +522,9 @@ async function approveKeyExchangeRequest(requestFileName,token){
   const grantExists=await graphGetJson(`/me/drive/special/approot:/key-grants/${encodePathSegment(`${requestData.requestId}.json`)}:/content`,token);
   if(grantExists)return false;
   const requesterLabel=requestData.requesterLabel||'不明な端末';
-  const approve=confirm(`鍵の共有リクエスト\n\n端末: ${requesterLabel}\n要求時刻: ${requestData.requestedAt||'不明'}\n\nこの端末のVault鍵を共有しますか？`);
+  let fingerprint;
+  try{fingerprint=await publicKeyFingerprint(requestData.requesterPublicKey);}catch{return false;}
+  const approve=confirm(`鍵の共有リクエスト\n\n確認コード: ${fingerprint}\n端末(自己申告): ${requesterLabel}\n要求時刻: ${requestData.requestedAt||'不明'}\n\n新しい端末に表示されている確認コードと完全に一致する場合だけOKを押してください。\n一致しない、または心当たりがない場合はキャンセルしてください。`);
   if(!approve)return false;
   const requesterPublicKey=await crypto.subtle.importKey('spki',base64ToBytes(requestData.requesterPublicKey),{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
   const rawVaultKey=await crypto.subtle.exportKey('raw',vaultKey);
@@ -448,11 +544,18 @@ async function processPendingKeyExchangeRequests(token,interactive){
   return approvedCount;
 }
 async function readCloudVault(token){
+  // eTagは内容より先に取る。間に別端末が書き込んでも、古いeTagでのPUTは412で弾かれる
+  const meta=await graphGetJson('/me/drive/special/approot:/vault.enc',token);
+  if(!meta)return null;
   const response=await graphRequest('/me/drive/special/approot:/vault.enc:/content',token);
   if(!response)return null;
   const remote=await response.json();
   if(remote.formatVersion!==1||!remote.encryptedPayload)throw new Error('クラウドVaultの形式が不明です');
-  return remote;
+  return {...remote,eTag:meta.eTag||''};
+}
+/** 同期の途中でロックされたら、それ以降の処理を止める */
+function assertSameSession(generation){
+  if(generation!==lockGeneration){const error=new Error('Vault was locked during sync');error.lockedDuringSync=true;throw error;}
 }
 async function applyCloudVault(remote){
   const localMicrosoft=state.settings.microsoft;
@@ -464,17 +567,31 @@ async function applyCloudVault(remote){
     throw new Error('クラウドのVaultをこの端末の鍵で復号できません。既存端末でこの端末への鍵共有を承認してください。');
   }
   const defaults=freshState();
-  state={...defaults,...restored,revision:Number(remote.revision)||restored.revision||0,updatedAt:remote.updatedAt||restored.updatedAt,dirty:false,settings:{...defaults.settings,...restored.settings,microsoft:localMicrosoft||restored.settings?.microsoft||null}};
+  state={...defaults,...restored,revision:Number(remote.revision)||restored.revision||0,updatedAt:remote.updatedAt||restored.updatedAt,dirty:false,syncedVersion:cloudVersionOf(remote),settings:{...defaults.settings,...restored.settings,microsoft:localMicrosoft||restored.settings?.microsoft||null}};
   state.categories=[...new Set([...DEFAULT_CATEGORIES,...(state.categories||[])])];
   await storeStateWithoutRevision();render();
 }
-async function uploadCloudVault(token){
-  const syncSnapshot=JSON.parse(JSON.stringify({...state,dirty:false}));
-  const payload={formatVersion:1,revision:syncSnapshot.revision,updatedAt:syncSnapshot.updatedAt,deviceId:syncSnapshot.deviceId,encryptedPayload:await encryptState(syncSnapshot)};
-  await graphRequest('/me/drive/special/approot:/vault.enc:/content',token,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+/**
+ * remoteがあればそのeTagをIf-Matchに付け、別端末が先に書き込んでいたら412で止める。
+ * remoteが無ければ、同時に作られていた場合に上書きしないようconflictBehavior=failで作る。
+ */
+async function uploadCloudVault(token,remote,generation){
+  if(remote)state.revision=nextUploadRevision(state.revision,remote.revision);
+  const uploadId=crypto.randomUUID();
+  const syncSnapshot=JSON.parse(JSON.stringify({...state,dirty:false,syncedVersion:uploadId}));
+  const payload={formatVersion:1,revision:syncSnapshot.revision,updatedAt:syncSnapshot.updatedAt,deviceId:syncSnapshot.deviceId,uploadId,encryptedPayload:await encryptState(syncSnapshot)};
+  const headers={'Content-Type':'application/json'};
+  let path='/me/drive/special/approot:/vault.enc:/content';
+  if(remote?.eTag)headers['If-Match']=remote.eTag;
+  else if(!remote)path+='?@microsoft.graph.conflictBehavior=fail';
+  await graphRequest(path,token,{method:'PUT',headers,body:JSON.stringify(payload)});
+  assertSameSession(generation);
+  state.syncedVersion=uploadId;
+  // アップロード中に編集されていたら、その変更はまだ未同期
+  state.dirty=state.revision!==syncSnapshot.revision;
+  await storeStateWithoutRevision();
   const wrapped=await dbGet('wrappedVaultKey');
   await graphRequest('/me/drive/special/approot:/wrapped-key.bin:/content',token,{method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:wrapped});
-  state.dirty=false;await storeStateWithoutRevision();
 }
 async function syncOneDrive({interactive=false}={}){
   if(syncInProgress){
@@ -483,28 +600,40 @@ async function syncOneDrive({interactive=false}={}){
   }
   if(!navigator.onLine){syncProblem='オフライン';updateSyncStatus();const message='オフラインでは同期できません';if(interactive){showAccountError(message);showToast(message);}return;}
   syncInProgress=true;syncProblem='';showAccountError('');updateSyncStatus();
+  const generation=lockGeneration;
   const previousMicrosoft=state.settings.microsoft;
   try{
     const session=await getOneDriveSession(interactive);
+    assertSameSession(generation);
     await ensureAppFolder(session.accessToken);
     const remote=await readCloudVault(session.accessToken);
+    assertSameSession(generation);
     state.settings.microsoft={account:'OneDrive App Folder',refreshToken:session.refreshToken||'',connectedAt:new Date().toISOString()};
     const exchangeResolved=await tryConsumeKeyExchangeGrant(session.accessToken,remote);
     if(exchangeResolved){
-      syncProblem='';showAccountError('');showToast('既存端末の承認で鍵を受け取りました。同期を再開しました。');
+      syncProblem='';showAccountError('');await updateRecoveryUI();
+      if(exchangeResolved.recoveryCleared){
+        const message='既存端末の承認で鍵を受け取りました。この端末の復旧設定（マスターパスワード／リカバリーキー）は前の鍵用で使えなくなったため解除しました。復旧設定をやり直してください。';
+        showAccountError(message);
+        if(confirm(`${message}\n\n今すぐ復旧設定を開きますか？`))await openRecoveryDialog();else showToast('設定の「復旧設定」からやり直してください');
+      }else showToast('既存端末の承認で鍵を受け取りました。同期を再開しました。');
       return;
     }
-    if(remote&&Number(remote.revision)>Number(state.revision)){
-      if(state.dirty){
-        const useCloud=confirm('別の端末に新しい変更があります。\n\nOK: クラウド版を使用\nキャンセル: この端末版を使用');
-        if(useCloud)await applyCloudVault(remote);else{state.revision=Number(remote.revision)+1;await uploadCloudVault(session.accessToken);}
-      }else await applyCloudVault(remote);
-    }else if(!remote||state.dirty||Number(remote.revision)<Number(state.revision))await uploadCloudVault(session.accessToken);
-    else{state.dirty=false;await storeStateWithoutRevision();}
+    assertSameSession(generation);
+    const plan=planSync({remoteVersion:cloudVersionOf(remote),syncedVersion:state.syncedVersion,localDirty:state.dirty});
+    if(plan==='conflict'){
+      const useCloud=confirm('この端末と別の端末の両方に、まだ同期していない変更があります。\n\nOK: クラウド版を使用（この端末の変更は消えます）\nキャンセル: この端末版を使用（別の端末の変更は消えます）');
+      assertSameSession(generation);
+      if(useCloud)await applyCloudVault(remote);else await uploadCloudVault(session.accessToken,remote,generation);
+    }else if(plan==='download')await applyCloudVault(remote);
+    else if(plan==='upload')await uploadCloudVault(session.accessToken,remote,generation);
+    else await storeStateWithoutRevision();
+    assertSameSession(generation);
     const approvedCount=await processPendingKeyExchangeRequests(session.accessToken,interactive);
     syncProblem='';showAccountError('');
     showToast(approvedCount>0?`OneDriveと同期しました（鍵要求 ${approvedCount}件を承認）`:'OneDriveと同期しました');
   }catch(error){
+    if(error?.lockedDuringSync||generation!==lockGeneration){console.info('Sync aborted because the vault was locked');syncProblem='';return;}
     state.settings.microsoft=previousMicrosoft;
     console.error('OneDrive sync failed',error);
     let message=oneDriveErrorMessage(error);
@@ -513,7 +642,7 @@ async function syncOneDrive({interactive=false}={}){
         const session=await getOneDriveSession(true);
         await ensureAppFolder(session.accessToken);
         const exchange=await createKeyExchangeRequest(session.accessToken);
-        message=`この端末ではクラウドVaultを復号できません。既存端末で同期を開き、鍵共有リクエスト（${exchange.requestId}）を承認してください。`;
+        message=`この端末ではクラウドVaultを復号できません。既存端末で同期を開き、確認コード「${exchange.fingerprint}」の鍵共有リクエストを承認してください。`;
       }catch(requestError){
         console.error('Key exchange request failed',requestError);
       }
@@ -532,11 +661,25 @@ async function connectGoogleAccount(){
   try{currentGoogleUser=await authenticateGoogle(ui.googleSignInButton);ui.authDialog.close();state.settings.google={sub:currentGoogleUser.sub,email:currentGoogleUser.email,name:currentGoogleUser.name};await persistState(true);updateAccountUI();showToast('Googleアカウントを確認しました');if(reopenSettings)ui.settingsDialog.showModal();}
   catch(error){console.error('Google authentication failed',error);ui.authError.textContent='Google認証を完了できませんでした。';showToast('Google認証に失敗しました');}
 }
+/**
+ * 起動時のGoogle本人確認。オフラインではGoogleに届かず先へ進めなくなるため、確認を省略して開く。
+ * この確認は暗号の壁ではなく画面の入口の確認なので、省略してもVaultの暗号化には影響しない。
+ * @returns {Promise<boolean>} オフラインのため省略したらtrue
+ */
 async function requireGoogleIdentity(){
-  if(!googleConfigured())return;
+  if(!googleConfigured())return false;
+  if(!navigator.onLine)return true;
   ui.authDialog.showModal();ui.authError.textContent='';
-  try{currentGoogleUser=await authenticateGoogle(ui.googleSignInButton);ui.authDialog.close();}
+  let onOffline;
+  const wentOffline=new Promise(resolve=>{onOffline=()=>resolve(true);window.addEventListener('offline',onOffline);});
+  try{
+    const result=await Promise.race([authenticateGoogle(ui.googleSignInButton),wentOffline]);
+    ui.authDialog.close();
+    if(result===true)return true;
+    currentGoogleUser=result;return false;
+  }
   catch(error){console.error('Google authentication failed',error);ui.authError.textContent='Google認証を完了できませんでした。';throw error;}
+  finally{window.removeEventListener('offline',onOffline);}
 }
 
 function bindEvents(){
@@ -547,7 +690,7 @@ function bindEvents(){
   ui.serviceName.addEventListener('blur',()=>{const guess=infer(ui.serviceName.value,ui.url.value);if(!ui.category.value)ui.category.value=guess.category;if(!ui.reading.value)ui.reading.value=guess.reading;if(!ui.tags.value)ui.tags.value=guess.tags.join(', ');});
   ui.settingsButton.onclick=()=>ui.settingsDialog.showModal();ui.closeSettings.onclick=()=>ui.settingsDialog.close();ui.lockTimeout.onchange=async()=>{state.settings.lockMinutes=Number(ui.lockTimeout.value);await persistState();resetLockTimer();};
   ui.lockButton.onclick=lockVault;ui.unlockButton.onclick=unlockVault;ui.exportButton.onclick=exportBackup;ui.importButton.onclick=()=>ui.importFile.click();ui.importFile.onchange=()=>{if(ui.importFile.files[0])importBackup(ui.importFile.files[0]);ui.importFile.value='';};
-  ui.recoveryButton.onclick=async()=>{ui.recoveryError.textContent='';ui.masterPassword.value='';ui.masterPasswordConfirm.value='';ui.recoveryKeyDisplay.hidden=true;ui.recoveryKeySaved.checked=false;await updateRecoveryUI();ui.recoveryDialog.showModal();};
+  ui.recoveryButton.onclick=openRecoveryDialog;
   ui.closeRecovery.onclick=()=>ui.recoveryDialog.close();
   ui.setMasterButton.onclick=async()=>{
     const password=ui.masterPassword.value;
@@ -577,19 +720,22 @@ function bindEvents(){
   ui.cancelRestoreButton.onclick=()=>{pendingRestore=null;ui.restoreDialog.close();};
   ui.confirmRestoreButton.onclick=confirmRestore;
   ui.googleConnectButton.onclick=connectGoogleAccount;ui.oneDriveConnectButton.onclick=()=>syncOneDrive({interactive:true});ui.syncButton.onclick=()=>syncOneDrive({interactive:true});
-  for(const event of ['pointerdown','keydown','touchstart'])document.addEventListener(event,resetLockTimer,{passive:true});
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)resetLockTimer();});
+  for(const event of ['pointerdown','keydown','touchstart'])document.addEventListener(event,onUserActivity,{passive:true,capture:true});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden){scheduleLock();retryPendingClipboardClear();}});
+  window.addEventListener('focus',retryPendingClipboardClear);
+  window.addEventListener('pageshow',scheduleLock);
   window.addEventListener('online',()=>{syncProblem='';if(state.dirty&&state.settings.microsoft)syncOneDrive();});
   window.addEventListener('offline',()=>{syncProblem='オフライン';updateSyncStatus();});
 }
 
 async function start(){
   bindEvents();try{
-    await openDatabase();await requireGoogleIdentity();await initializeKeys();await loadState();
+    await openDatabase();const identitySkipped=await requireGoogleIdentity();await initializeKeys();await loadState();
     if(!state.settings.deviceLabel)await updateLocalStateMetadata(()=>{state.settings.deviceLabel=detectDeviceLabel();});
     if(currentGoogleUser&&state.settings.google&&state.settings.google.sub!==currentGoogleUser.sub)throw new Error('登録済みとは異なるGoogleアカウントです');
     if(currentGoogleUser&&!state.settings.google){state.settings.google={sub:currentGoogleUser.sub,email:currentGoogleUser.email,name:currentGoogleUser.name};await persistState(true);}
     ui.lockTimeout.value=String(state.settings.lockMinutes??15);render();resetLockTimer();updateRecoveryUI();
+    if(identitySkipped)showToast('オフラインのため、Googleの確認を省略して開きました');
     if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
     if(state.settings.microsoft&&navigator.onLine)setTimeout(()=>syncOneDrive(),500);
   }catch(error){console.error('Startup failed',error);ui.emptyState.hidden=false;ui.emptyTitle.textContent='起動できませんでした';ui.emptyMessage.textContent=error.message||'このブラウザでIndexedDBとWeb Cryptoを利用できるか確認してください。';}

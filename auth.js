@@ -160,6 +160,8 @@ export async function authorizeMicrosoft() {
   if (!microsoftConfigured()) throw new Error('Microsoft OAuth client ID is not configured');
   const { verifier, challenge } = await createPkce();
   const state = randomValue(24);
+  // 前回の試行で取り残されたコールバック結果は、今回のstateと合わないので先に捨てる
+  try { localStorage.removeItem('kagicho-ms-oauth-result'); } catch {}
   sessionStorage.setItem('kagicho-ms-oauth', JSON.stringify({ state, verifier, createdAt: Date.now() }));
   const params = new URLSearchParams({ client_id: APP_CONFIG.microsoftClientId, response_type: 'code', redirect_uri: microsoftRedirectUri(), response_mode: 'query', scope: APP_CONFIG.microsoftScopes.join(' '), state, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' });
   const popup = window.open(`https://login.microsoftonline.com/${APP_CONFIG.microsoftTenant}/oauth2/v2.0/authorize?${params}`, 'kagicho-microsoft', 'popup,width=520,height=720');
@@ -187,7 +189,9 @@ export async function authorizeMicrosoft() {
       if (done || consuming || data?.type !== 'kagicho-ms-oauth') return;
       const saved = JSON.parse(sessionStorage.getItem('kagicho-ms-oauth') || '{}');
       const callback = new URLSearchParams(data.search);
-      if (callback.get('state') !== saved.state || Date.now() - saved.createdAt > 180000) return finish(new Error('Microsoft OAuth state validation failed'));
+      // stateが合わない結果は別の試行のもの(古い残りや別タブ)。失敗にせず無視して、今回の結果を待ち続ける
+      if (!saved.state || callback.get('state') !== saved.state) return;
+      if (Date.now() - saved.createdAt > 180000) return finish(new Error('Microsoft OAuth state validation failed'));
       consuming = true;
       if (callback.get('error')) return finish(new Error(callback.get('error_description') || callback.get('error')));
       try { finish(null, await exchangeMicrosoftCode(callback.get('code'), saved.verifier)); } catch (error) { finish(error); }
