@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=22 / kagicho-v22。 -->
+<!-- 鍵帳PWA本体。キャッシュ版はapp.js?v=24 / kagicho-v24。 -->
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
@@ -11,7 +11,7 @@
   <meta name="description" content="ローカル優先の軽量パスワード管理PWA">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=11">
+  <link rel="stylesheet" href="styles.css?v=12">
   <title>鍵帳</title>
 </head>
 <body>
@@ -97,6 +97,14 @@
         <button id="openChangePageButton" type="button" class="secondary" hidden>サイトの変更ページを開く</button>
         <button id="changeLaterButton" type="button" class="ghost" hidden>次にログインしたら変える</button>
       </div>
+      <label class="two-factor-field">2段階認証
+        <select id="twoFactor">
+          <option value="">なし・わからない</option>
+          <option value="sms">SMS・メールのコード</option>
+          <option value="app">認証アプリ・パスキー</option>
+        </select>
+        <small>認証アプリ・パスキーにすると、使い回し・漏えいの一覧から外れます（メールアカウントは外れません）</small>
+      </label>
       <section id="previousPasswordPanel" class="previous-panel" hidden>
         <strong>変更前のパスワードがあります</strong>
         <small id="previousPasswordInfo"></small>
@@ -160,6 +168,9 @@
         <p id="recoveryKeyText" class="recovery-key"></p>
         <label class="recovery-check"><input id="recoveryKeySaved" type="checkbox"> 保存しました</label>
       </div>
+      <div class="setting-row"><div><strong>OneDrive にも置く</strong><small>別の端末を、元の端末での承認なしにマスターパスワードだけで追加できます</small></div></div>
+      <label class="recovery-check"><input id="cloudRecoveryToggle" type="checkbox"> OneDrive に置く</label>
+      <p class="recovery-note">新しい端末で OneDrive と同期すると、マスターパスワード（またはリカバリーキー）を聞かれ、入れればそのまま使えます。2台を同時に操作する必要はありません。そのかわり、Microsoft アカウントが乗っ取られるとマスターパスワードの総当たりを試される余地ができるので、推測されにくい長いパスワード（4〜5語のつなぎなど）にしてください。</p>
       <p id="recoveryError" class="error-text"></p>
     </section>
   </dialog>
@@ -167,8 +178,8 @@
   <dialog id="restoreDialog" class="sheet-dialog">
     <section class="sheet settings-sheet">
       <div class="sheet-handle"></div>
-      <div class="sheet-header"><div><p class="eyebrow">RESTORE</p><h2>バックアップの復元</h2></div><button id="closeRestore" class="icon-button" aria-label="閉じる">×</button></div>
-      <p class="recovery-note">このバックアップは別の端末で作成されたものです。マスターパスワードかリカバリーキーを入力してください。</p>
+      <div class="sheet-header"><div><p class="eyebrow">RESTORE</p><h2 id="restoreTitle">バックアップの復元</h2></div><button id="closeRestore" class="icon-button" aria-label="閉じる">×</button></div>
+      <p id="restoreNote" class="recovery-note">このバックアップは別の端末で作成されたものです。マスターパスワードかリカバリーキーを入力してください。</p>
       <label>マスターパスワード<input id="restoreMasterPassword" type="password" autocomplete="current-password" placeholder="マスターパスワード"></label>
       <label>リカバリーキー<input id="restoreRecoveryKey" type="text" autocomplete="off" placeholder="XXXX-XXXX-…（マスターパスワードを使う場合は空欄）"></label>
       <p id="restoreError" class="error-text"></p>
@@ -198,6 +209,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=22" type="module"></script>
+  <script src="app.js?v=24" type="module"></script>
 </body>
 </html>

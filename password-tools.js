@@ -79,7 +79,29 @@ export function isBreached(record) {
 
 /** 登録の優先順位（小さいほど先）。漏えいしたものを最優先、次にカテゴリ順。 */
 export function recordRank(record) {
-  return isBreached(record) ? -1 : categoryRank(record.category);
+  if (isBreached(record)) return -1;
+  // SMS・メールのコードの2段階認証は、同じカテゴリの中で後ろに回す
+  return categoryRank(record.category) + (record.twoFactor === 'sms' ? 0.5 : 0);
+}
+
+/** 2段階認証の種類。''=なし・わからない、'sms'=SMS・メールのコード、'app'=認証アプリ・パスキー。 */
+export const TWO_FACTOR_LABELS = { '': 'なし・わからない', sms: 'SMS・メールのコード', app: '認証アプリ・パスキー' };
+
+/**
+ * メールアカウント（Google・Microsoft・Apple・Yahoo などのメールを含むアカウント）か。
+ * 多くのサイトはメールでパスワードをリセットできるので、2段階認証があってもパスワードを変える対象に残す。
+ */
+export function isMailAccount(record) {
+  const haystack = `${record.serviceName || ''} ${hostFrom(record)}`.toLowerCase();
+  return /gmail|google|outlook|hotmail|live\.com|microsoft|icloud|apple|yahoo|mail|メール/.test(haystack);
+}
+
+/**
+ * 2段階認証（認証アプリ・パスキー）があるので、パスワードの変更を後回しにできる登録か。
+ * SMS・メールのコードは破られることがあるので対象にしない。メールアカウントも対象にしない。
+ */
+export function isSecuredBy2FA(record) {
+  return record.twoFactor === 'app' && !isMailAccount(record);
 }
 
 /** 優先順位で並べるための比較関数。 */
@@ -119,14 +141,20 @@ export function isPreviousPasswordExpired(record, now = new Date()) {
 }
 
 /**
- * 使い回しの一覧に出すまとまり。「後で変える」印の登録は外し、印の無い登録が残らないまとまりは出さない。
+ * 使い回しの一覧に出すまとまり。「後で変える」印の登録と、2段階認証（認証アプリ・パスキー）で守られた登録は外し、
+ * 残る登録の無いまとまりは出さない。
  * @template {{changeLater?:boolean}} T
  * @param {T[][]} groups findReusedGroups の結果
  * @returns {{records:T[], total:number, later:number}[]}
  */
 export function visibleReusedGroups(groups) {
   return groups
-    .map(g => ({ records: g.filter(r => !r.changeLater), total: g.length, later: g.filter(r => r.changeLater).length }))
+    .map(g => ({
+      records: g.filter(r => !r.changeLater && !isSecuredBy2FA(r)),
+      total: g.length,
+      later: g.filter(r => r.changeLater).length,
+      secured: g.filter(r => !r.changeLater && isSecuredBy2FA(r)).length,
+    }))
     .filter(g => g.records.length > 0);
 }
 
@@ -260,7 +288,7 @@ export function isImportant(record) {
 export function planTriage(records) {
   const online = records.filter(r => !isLocalDevice(r));
   const reused = new Set(findReusedGroups(online).flat());
-  const problems = online.filter(r => !r.changeLater && (reused.has(r) || isBreached(r)));
+  const problems = online.filter(r => !r.changeLater && !isSecuredBy2FA(r) && (reused.has(r) || isBreached(r)));
   return {
     keep: problems.filter(isImportant).sort(compareByPriority),
     later: problems.filter(r => !isImportant(r)),

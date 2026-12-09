@@ -5,7 +5,7 @@
 import { authenticateGoogle, googleConfigured, microsoftConfigured, getMicrosoftAccessToken, clearMicrosoftAccessToken } from './auth.js?v=13';
 import { cloudVersionOf, planSync, nextUploadRevision } from './sync-plan.js?v=13';
 import { readBrowserCsv, hostOf, planImport, toBrowserCsv } from './csv-import.js?v=16';
-import { generatePassword as makePassword, normalizeGeneratorOptions, findReusedGroups, isPreviousPasswordExpired, PREVIOUS_PASSWORD_DAYS, isBreached, compareByPriority, visibleReusedGroups, changePasswordUrl, checkPwnedPasswords, isLocalDevice, planTriage } from './password-tools.js?v=21';
+import { generatePassword as makePassword, normalizeGeneratorOptions, findReusedGroups, isPreviousPasswordExpired, PREVIOUS_PASSWORD_DAYS, isBreached, compareByPriority, visibleReusedGroups, changePasswordUrl, checkPwnedPasswords, isLocalDevice, planTriage, isSecuredBy2FA, TWO_FACTOR_LABELS } from './password-tools.js?v=23';
 
 const DB_NAME = 'kagicho-vault';
 const DB_VERSION = 1;
@@ -29,7 +29,7 @@ const SERVICE_RULES = [
 ];
 
 const $ = id => document.getElementById(id);
-const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','triageButton','togglePassword','previousPasswordValue','togglePreviousPassword','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton'].map(id => [id,$(id)]));
+const ui = Object.fromEntries(['searchInput','clearSearch','categoryChips','resultTitle','resultCount','credentialList','emptyState','emptyTitle','emptyMessage','addButton','editorDialog','editorForm','editorTitle','recordId','serviceName','userId','password','generatePassword','url','category','tags','reading','memo','advancedFields','deleteButton','settingsButton','settingsDialog','closeSettings','lockTimeout','exportButton','importButton','importFile','browserImportButton','browserImportFile','browserExportButton','genLength','genSymbols','genDigitsOnly','reuseWarning','changePasswordButton','previousPasswordPanel','previousPasswordInfo','copyPreviousPassword','copyNewPassword','revertPassword','clearPreviousPassword','openChangePageButton','changeLaterButton','breachWarning','breachCheckButton','breachStatusText','bulkLaterButton','triageButton','togglePassword','twoFactor','previousPasswordValue','togglePreviousPassword','lockButton','lockDialog','unlockButton','toast','syncButton','syncStatus','categoryOptions','googleAccountText','googleConnectButton','oneDriveAccountText','oneDriveConnectButton','accountError','authDialog','googleSignInButton','authError','recoveryStatusText','recoveryButton','recoveryDialog','closeRecovery','masterStatusText','masterPassword','masterPasswordConfirm','setMasterButton','recoveryKeyStatusText','generateRecoveryKeyButton','recoveryKeyDisplay','recoveryKeyText','recoveryKeySaved','recoveryError','restoreDialog','closeRestore','restoreMasterPassword','restoreRecoveryKey','restoreError','cancelRestoreButton','confirmRestoreButton','cloudRecoveryToggle','restoreTitle','restoreNote'].map(id => [id,$(id)]));
 
 let db;
 let vaultKey = null;
@@ -178,7 +178,7 @@ function render(){
 }
 /** 検索・カテゴリ・使い回し・漏えいで絞り込んでいるときだけ、表示中の登録をまとめて「後で変える」にするボタンを出す。 */
 /** 漏えいとして数える登録か。機器（192.168 など）は外す。 */
-function isOnlineBreached(record){return isBreached(record)&&!isLocalDevice(record);}
+function isOnlineBreached(record){return isBreached(record)&&!isLocalDevice(record)&&!isSecuredBy2FA(record);}
 /**
  * 絞り込んでいるときだけ、表示中の登録をまとめて「後で変える」にするボタンを出す。
  * 「後で変える」の一覧では逆に、まとめて外すボタンにする（振り分けの間違いを戻すため）。
@@ -222,7 +222,7 @@ async function triageImportant(){
 function renderReusedGroups(groups,query){
   const shown=query?groups.filter(g=>g.records.some(r=>scoreRecord(r,query)>0)):groups;
   for(const group of shown){
-    const heading=document.createElement('h3');heading.className='reuse-heading';heading.textContent=`同じパスワード・${group.total}件${group.later?`（うち${group.later}件は後で変える）`:''}`;
+    const heading=document.createElement('h3');heading.className='reuse-heading';const notes=[group.later?`${group.later}件は後で変える`:'',group.secured?`${group.secured}件は2段階認証あり`:''].filter(Boolean).join('・');heading.textContent=`同じパスワード・${group.total}件${notes?`（うち${notes}）`:''}`;
     ui.credentialList.append(heading);group.records.forEach(record=>ui.credentialList.append(cardFor(record)));
   }
   shownRecords=shown.flatMap(g=>g.records);const total=shownRecords.length;
@@ -233,15 +233,20 @@ function renderReusedGroups(groups,query){
 }
 /** 漏えい・後で変える の一覧。優先順（漏えい→金融・通販→…）に並べる。 */
 function renderFlagged(view,query){
-  const match=view==='breached'?isOnlineBreached:r=>!!r.changeLater;
+  const match=view==='breached'?isOnlineBreached:view==='secured'?r=>!!r.twoFactor:r=>!!r.changeLater;
+  const text={
+    breached:{title:'漏えい',count:'最優先で変えてください',empty:'漏えいの記録はありません',hint:'設定の「漏えいチェック」で調べた結果です。'},
+    secured:{title:'2段階認証あり',count:'認証アプリ・パスキーのものは使い回し・漏えいの一覧から外しています',empty:'2段階認証ありの登録はありません',hint:'編集画面の「2段階認証」で設定できます。'},
+    later:{title:'後で変える',count:'次にログインしたときに変える',empty:'後で変える登録はありません',hint:'編集画面の「次にログインしたら変える」で印を付けられます。'},
+  }[view];
   const all=state.records.filter(match);
   const records=all.filter(r=>!query||scoreRecord(r,query)>0).sort(compareByPriority);
   shownRecords=records;records.forEach(record=>ui.credentialList.append(cardFor(record)));
-  ui.resultTitle.textContent=view==='breached'?'漏えい':'後で変える';
-  ui.resultCount.textContent=view==='breached'?`${records.length}件（最優先で変えてください）`:`${records.length}件（次にログインしたときに変える）`;
+  ui.resultTitle.textContent=text.title;
+  ui.resultCount.textContent=`${records.length}件（${text.count}）`;
   ui.emptyState.hidden=records.length!==0;
-  ui.emptyTitle.textContent=all.length?'見つかりませんでした':(view==='breached'?'漏えいの記録はありません':'後で変える登録はありません');
-  ui.emptyMessage.textContent=all.length?'検索語を変えてみてください。':(view==='breached'?'設定の「漏えいチェック」で調べた結果です。':'編集画面の「次にログインしたら変える」で印を付けられます。');
+  ui.emptyTitle.textContent=all.length?'見つかりませんでした':text.empty;
+  ui.emptyMessage.textContent=all.length?'検索語を変えてみてください。':text.hint;
 }
 function updateAccountUI(){
   if(!googleConfigured()){ui.googleAccountText.textContent='Google Client IDが未設定';ui.googleConnectButton.disabled=true;}
@@ -258,6 +263,7 @@ function renderCategories(visibleGroups){
     ['breached','漏えい',state.records.filter(isOnlineBreached).length,'chip-danger'],
     ['reused','使い回し',visibleGroups.reduce((n,g)=>n+g.records.length,0),'chip-warn'],
     ['later','後で変える',state.records.filter(r=>r.changeLater).length,'chip-later'],
+    ['secured','2段階認証あり',state.records.filter(r=>r.twoFactor).length,'chip-secured'],
   ];
   for(const [view,label,count,cls] of special){
     if(!count&&specialView!==view)continue;
@@ -271,7 +277,8 @@ function badgesFor(record){
   let html='';
   if(isOnlineBreached(record))html+='<span class="reuse-badge breach-badge">漏えい</span>';
   if(record.changeLater)html+='<span class="reuse-badge later-badge">後で変える</span>';
-  else if(reusedIds.has(record.id))html+='<span class="reuse-badge">使い回し</span>';
+  else if(reusedIds.has(record.id)&&!isSecuredBy2FA(record))html+='<span class="reuse-badge">使い回し</span>';
+  if(record.twoFactor)html+=`<span class="reuse-badge tfa-badge">${record.twoFactor==='app'?'2段階':'2段階(SMS)'}</span>`;
   return html;
 }
 /** パスワードをコピーしたときに添える注意。 */
@@ -335,7 +342,7 @@ function openEditor(record=null){
   for(const key of ['serviceName','userId','password','url','category','reading','memo'])ui[key].value=record?.[key]||'';
   ui.tags.value=(record?.tags||[]).join(', ');
   setPasswordVisible(false);setPreviousVisible(false);
-  setGeneratorOptions(record?.generatorOptions);ui.changePasswordButton.hidden=!record;updatePreviousPanel(record);updateReuseWarning();updateChangeLaterButton(record);updateChangePageButton();
+  setGeneratorOptions(record?.generatorOptions);ui.changePasswordButton.hidden=!record;updatePreviousPanel(record);updateReuseWarning();updateChangeLaterButton(record);updateChangePageButton();ui.twoFactor.value=record?.twoFactor||'';
   ui.editorDialog.showModal();setTimeout(()=>ui.serviceName.focus(),50);
 }
 function currentEditorRecord(){const id=ui.recordId.value;return id?state.records.find(x=>x.id===id)||null:null;}
@@ -358,6 +365,15 @@ function openChangePage(){
   const url=changePasswordUrl(ui.url.value.trim());if(!url)return;
   window.open(url,'_blank','noopener,noreferrer');
   showToast('変更ページを開きました。開けないサイトでは、サイト内の設定から変更してください',4500);
+}
+/** 2段階認証の種類を、登録済みならすぐ保存する（新規は保存ボタンで保存）。 */
+async function saveTwoFactor(){
+  const record=currentEditorRecord();if(!record)return;
+  const before=record.twoFactor||'';record.twoFactor=ui.twoFactor.value;
+  if(!await persistState()){record.twoFactor=before;ui.twoFactor.value=before;return;}
+  render();
+  const note=isSecuredBy2FA(record)?'使い回し・漏えいの一覧から外しました':record.twoFactor==='app'?'メールアカウントなので、パスワードの変更対象に残します':record.twoFactor==='sms'?'SMS・メールのコードは破られることがあるので、変更対象に残します':'';
+  showToast(`2段階認証を「${TWO_FACTOR_LABELS[record.twoFactor]}」にしました${note?`。${note}`:''}`,4500);
 }
 /** 「後で変える」印をすぐ付け外しする。 */
 async function toggleChangeLater(){
@@ -417,7 +433,7 @@ async function purgeExpiredPreviousPasswords(){
 }
 async function saveEditor(){
   const now=new Date().toISOString(), id=ui.recordId.value;let record=id?state.records.find(x=>x.id===id):null;const inferred=infer(ui.serviceName.value,ui.url.value);
-  const values={serviceName:ui.serviceName.value.trim()||inferred.name,userId:ui.userId.value.trim(),password:ui.password.value,url:ui.url.value.trim(),category:ui.category.value.trim()||inferred.category,tags:ui.tags.value.trim()?ui.tags.value.split(/[、,，]/).map(x=>x.trim()).filter(Boolean):inferred.tags,reading:ui.reading.value.trim()||inferred.reading,memo:ui.memo.value.trim(),generatorOptions:readGeneratorOptions(),updatedAt:now};
+  const values={serviceName:ui.serviceName.value.trim()||inferred.name,userId:ui.userId.value.trim(),password:ui.password.value,url:ui.url.value.trim(),category:ui.category.value.trim()||inferred.category,tags:ui.tags.value.trim()?ui.tags.value.split(/[、,，]/).map(x=>x.trim()).filter(Boolean):inferred.tags,reading:ui.reading.value.trim()||inferred.reading,memo:ui.memo.value.trim(),generatorOptions:readGeneratorOptions(),twoFactor:ui.twoFactor.value,updatedAt:now};
   // 手で書き換えたときも、元のパスワードを変更前として残す
   // 漏えいの結果と「後で変える」は古いパスワードのものなので外す
   if(record?.password&&record.password!==values.password){Object.assign(values,{previousPassword:record.password,previousBreach:record.breach||null,passwordChangedAt:now,breach:null,changeLater:false});}
@@ -557,6 +573,50 @@ async function updateRecoveryUI(){
   ui.recoveryStatusText.textContent=parts.length?parts.join(' / '):'未設定（端末を失うと復元できません）';
   ui.masterStatusText.textContent=record.master?`設定済み（${record.master.updatedAt.slice(0,10)}）`:'未設定';
   ui.recoveryKeyStatusText.textContent=record.recoveryKey?`発行済み（${record.recoveryKey.updatedAt.slice(0,10)}）`:'未発行';
+  ui.cloudRecoveryToggle.checked=state.settings.cloudRecovery===true;
+}
+/*
+ * 復旧用ラップ（マスターパスワード／リカバリーキーで包んだVault鍵）をOneDriveにも置く。
+ * 新しい端末は、元の端末の承認を待たずに、マスターパスワードかリカバリーキーで鍵を受け取れる。
+ * 設定は state.settings.cloudRecovery（同期される）。true で置き、false で消す。未設定なら何もしない。
+ * 端末ごとに最後に置いた内容の目印を IndexedDB の cloudRecoveryUploaded に持ち、同じ内容は置き直さない。
+ */
+const CLOUD_RECOVERY_PATH='/me/drive/special/approot:/recovery.json';
+function recoverySignature(record){return `${record?.master?.updatedAt||''}|${record?.recoveryKey?.updatedAt||''}`;}
+/** 同期が成功した後（この端末の鍵でクラウドVaultを扱えると分かった後）に呼ぶ */
+async function syncCloudRecovery(token){
+  const setting=state.settings.cloudRecovery;
+  const marker=await dbGet('cloudRecoveryUploaded');
+  if(setting===false){
+    if(marker==='deleted')return;
+    await graphRequest(CLOUD_RECOVERY_PATH,token,{method:'DELETE'});
+    await dbPut('cloudRecoveryUploaded','deleted');
+    return;
+  }
+  if(setting!==true)return;
+  const record=await getRecoveryRecord();
+  if(!record.master&&!record.recoveryKey)return;
+  const signature=recoverySignature(record);
+  if(marker===signature)return;
+  await graphPutJson(`${CLOUD_RECOVERY_PATH}:/content`,token,{format:'kagicho-cloud-recovery',version:1,master:record.master,recoveryKey:record.recoveryKey,uploadedAt:new Date().toISOString()});
+  await dbPut('cloudRecoveryUploaded',signature);
+}
+async function readCloudRecovery(token){
+  const data=await graphGetJson(`${CLOUD_RECOVERY_PATH}:/content`,token);
+  if(data?.format!=='kagicho-cloud-recovery'||(!data.master&&!data.recoveryKey))return null;
+  return {master:data.master||null,recoveryKey:data.recoveryKey||null};
+}
+function openRestoreDialog(payload){
+  pendingRestore=payload;
+  const cloud=payload.source==='cloud';
+  ui.restoreTitle.textContent=cloud?'OneDriveの鍵帳を使う':'バックアップの復元';
+  ui.restoreNote.textContent=cloud
+    ?'OneDriveの鍵帳は別の端末の鍵で暗号化されています。マスターパスワードかリカバリーキーを入れると、この端末でも使えるようになります（元の端末での承認は不要です）。'
+    :'このバックアップは別の端末で作成されたものです。マスターパスワードかリカバリーキーを入力してください。';
+  ui.confirmRestoreButton.textContent=cloud?'この端末で使う':'復元する';
+  ui.restoreMasterPassword.value='';ui.restoreRecoveryKey.value='';ui.restoreError.textContent='';
+  if(ui.settingsDialog.open)ui.settingsDialog.close();
+  if(!ui.restoreDialog.open)ui.restoreDialog.showModal();
 }
 async function exportBackup(){
   await saveQueue;const encrypted=await dbGet('vault');const wrapped=await dbGet('wrappedVaultKey');const recovery=await getRecoveryRecord();
@@ -650,9 +710,7 @@ async function importBackup(file){
       return;
     }
     if(payload.recovery&&(payload.recovery.master||payload.recovery.recoveryKey)){
-      pendingRestore=payload;
-      ui.restoreMasterPassword.value='';ui.restoreRecoveryKey.value='';ui.restoreError.textContent='';
-      ui.restoreDialog.showModal();
+      openRestoreDialog({...payload,source:'backup'});
       return;
     }
     throw new Error('No recovery path in backup');
@@ -672,6 +730,24 @@ async function confirmRestore(){
       throw new Error('マスターパスワードかリカバリーキーを入力してください');
     }
     const restored=await decryptStateWith(candidateKey,pendingRestore.vault);
+    if(pendingRestore.source==='cloud'){
+      if(!confirm(`OneDriveの鍵帳（${restored.records?.length||0}件）をこの端末で使います。この端末にある内容はOneDriveの内容に置き換わります。続けますか？`))return;
+      const {remote,refreshToken}=pendingRestore;
+      lockGeneration+=1; // 鍵と中身を入れ替えるので、進行中の同期の結果は捨てる
+      vaultKey=candidateKey;
+      await writeWrappedVaultKeyForCurrentDevice(candidateKey);
+      await dbPut('recovery',recovery);
+      await dbPut('cloudRecoveryUploaded',recoverySignature(recovery));
+      state.settings.microsoft={account:'OneDrive App Folder',refreshToken:refreshToken||'',connectedAt:new Date().toISOString()};
+      state.settings.keyExchange=null;
+      await applyCloudVault(remote);
+      pendingRestore=null;
+      ui.restoreDialog.close();
+      syncProblem='';showAccountError('');
+      render();updateRecoveryUI();updateAccountUI();updateSyncStatus();resetLockTimer();
+      showToast('OneDriveの鍵帳をこの端末で使えるようにしました');
+      return;
+    }
     if(!confirm(`${restored.records?.length||0}件のバックアップで現在の内容を置き換えますか？`))return;
     lockGeneration+=1; // 鍵と中身を入れ替えるので、進行中の同期の結果は捨てる
     vaultKey=candidateKey;
@@ -780,7 +856,7 @@ async function approveKeyExchangeRequest(requestFileName,token){
   const requesterLabel=requestData.requesterLabel||'不明な端末';
   let fingerprint;
   try{fingerprint=await publicKeyFingerprint(requestData.requesterPublicKey);}catch{return false;}
-  const approve=confirm(`鍵の共有リクエスト\n\n確認コード: ${fingerprint}\n端末(自己申告): ${requesterLabel}\n要求時刻: ${requestData.requestedAt||'不明'}\n\n新しい端末に表示されている確認コードと完全に一致する場合だけOKを押してください。\n一致しない、または心当たりがない場合はキャンセルしてください。`);
+  const approve=confirm(`鍵の共有リクエスト\n\n確認コード: ${fingerprint}\n端末(自己申告): ${requesterLabel}\n要求時刻: ${requestData.requestedAt||'不明'}\n\n新しい端末に表示された確認コード（控えたもの）と完全に一致する場合だけOKを押してください。\n一致しない、または心当たりがない場合はキャンセルしてください。`);
   if(!approve)return false;
   const requesterPublicKey=await crypto.subtle.importKey('spki',base64ToBytes(requestData.requesterPublicKey),{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
   const rawVaultKey=await crypto.subtle.exportKey('raw',vaultKey);
@@ -885,6 +961,9 @@ async function syncOneDrive({interactive=false}={}){
     else if(plan==='upload')await uploadCloudVault(session.accessToken,remote,generation);
     else await storeStateWithoutRevision();
     assertSameSession(generation);
+    try{await syncCloudRecovery(session.accessToken);}
+    catch(error){console.error('Cloud recovery sync failed',error);if(interactive)showToast('OneDriveへの復旧情報の保存に失敗しました。もう一度同期してください');}
+    assertSameSession(generation);
     const approvedCount=await processPendingKeyExchangeRequests(session.accessToken,interactive);
     syncProblem='';showAccountError('');
     showToast(approvedCount>0?`OneDriveと同期しました（鍵要求 ${approvedCount}件を承認）`:'OneDriveと同期しました');
@@ -897,8 +976,15 @@ async function syncOneDrive({interactive=false}={}){
       try{
         const session=await getOneDriveSession(true);
         await ensureAppFolder(session.accessToken);
-        const exchange=await createKeyExchangeRequest(session.accessToken);
-        message=`この端末ではクラウドVaultを復号できません。既存端末で同期を開き、確認コード「${exchange.fingerprint}」の鍵共有リクエストを承認してください。`;
+        const cloudRecovery=await readCloudRecovery(session.accessToken);
+        const remote=cloudRecovery?await readCloudVault(session.accessToken):null;
+        if(cloudRecovery&&remote){
+          openRestoreDialog({source:'cloud',recovery:cloudRecovery,vault:remote.encryptedPayload,remote,refreshToken:session.refreshToken});
+          message='マスターパスワード（またはリカバリーキー）を入れると、この端末でもOneDriveの鍵帳を使えます。';
+        }else{
+          const exchange=await createKeyExchangeRequest(session.accessToken);
+          message=`この端末ではクラウドVaultを復号できません。確認コード「${exchange.fingerprint}」を控えて（スマホで撮影するなど）、あとで既存端末で同期したときに出るコードと見比べて承認してください。2台を同時に操作する必要はありません。承認後、この端末でもう一度同期すると使えるようになります。（承認せずに済ませたい場合: 既存端末の「復旧設定」でマスターパスワードを設定し「OneDrive に置く」をオンにして同期すると、次からこの端末ではマスターパスワードを入れるだけで使えます）`;
+        }
       }catch(requestError){
         console.error('Key exchange request failed',requestError);
       }
@@ -943,7 +1029,7 @@ function bindEvents(){
   ui.editorForm.addEventListener('submit',event=>{event.preventDefault();if(event.submitter?.value==='cancel'){ui.editorDialog.close();return;}if(!ui.editorForm.reportValidity())return;saveEditor();});
   ui.deleteButton.onclick=deleteCurrent;ui.generatePassword.onclick=generatePassword;
   ui.password.addEventListener('input',updateReuseWarning);ui.genDigitsOnly.onchange=()=>{ui.genSymbols.disabled=ui.genDigitsOnly.checked;};
-  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.togglePassword.onclick=()=>setPasswordVisible(ui.password.type==='password');ui.togglePreviousPassword.onclick=()=>setPreviousVisible(!previousVisible);ui.editorDialog.addEventListener('close',()=>{setPasswordVisible(false);setPreviousVisible(false);});ui.triageButton.onclick=triageImportant;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
+  ui.changePasswordButton.onclick=changePassword;ui.openChangePageButton.onclick=openChangePage;ui.changeLaterButton.onclick=toggleChangeLater;ui.twoFactor.onchange=saveTwoFactor;ui.url.addEventListener('input',updateChangePageButton);ui.breachCheckButton.onclick=runBreachCheck;ui.bulkLaterButton.onclick=bulkChangeLater;ui.togglePassword.onclick=()=>setPasswordVisible(ui.password.type==='password');ui.togglePreviousPassword.onclick=()=>setPreviousVisible(!previousVisible);ui.editorDialog.addEventListener('close',()=>{setPasswordVisible(false);setPreviousVisible(false);});ui.triageButton.onclick=triageImportant;ui.revertPassword.onclick=revertPassword;ui.clearPreviousPassword.onclick=clearPreviousPassword;
   ui.copyPreviousPassword.onclick=()=>{const r=currentEditorRecord();if(r?.previousPassword)copyValue(r,r.previousPassword,'変更前のパスワード',{secret:true});};
   ui.copyNewPassword.onclick=()=>{const r=currentEditorRecord();if(r?.password)copyValue(r,r.password,'新しいパスワード',{secret:true});};
   ui.url.addEventListener('blur',()=>{const guess=infer(ui.serviceName.value,ui.url.value);if(!ui.serviceName.value)ui.serviceName.value=guess.name;if(!ui.category.value)ui.category.value=guess.category;if(!ui.reading.value)ui.reading.value=guess.reading;if(!ui.tags.value)ui.tags.value=guess.tags.join(', ');});
@@ -977,6 +1063,18 @@ function bindEvents(){
     finally{ui.generateRecoveryKeyButton.disabled=false;}
   };
   ui.recoveryDialog.addEventListener('cancel',event=>{if(!ui.recoveryKeyDisplay.hidden&&!ui.recoveryKeySaved.checked)event.preventDefault();});
+  ui.cloudRecoveryToggle.onchange=async()=>{
+    const enabled=ui.cloudRecoveryToggle.checked;
+    const record=await getRecoveryRecord();
+    if(enabled&&!record.master&&!record.recoveryKey){ui.cloudRecoveryToggle.checked=false;ui.recoveryError.textContent='先にマスターパスワードを設定してください。';return;}
+    if(enabled&&!confirm('マスターパスワードで包んだ鍵をOneDriveに置きます。\n\nMicrosoftアカウントが乗っ取られると、マスターパスワードの総当たりを試される余地ができます。推測されにくい長いマスターパスワードにしていることを確かめてください。\n\n置きますか？')){ui.cloudRecoveryToggle.checked=false;return;}
+    state.settings.cloudRecovery=enabled;
+    if(enabled)await dbPut('cloudRecoveryUploaded','');
+    if(!await persistState())return;
+    ui.recoveryError.textContent='';
+    if(state.settings.microsoft){showToast(enabled?'OneDriveに置いています…':'OneDriveから消しています…');await syncOneDrive({interactive:true});}
+    else showToast(enabled?'OneDriveに接続して同期すると置かれます':'オフにしました');
+  };
   ui.closeRestore.onclick=()=>{pendingRestore=null;ui.restoreDialog.close();};
   ui.cancelRestoreButton.onclick=()=>{pendingRestore=null;ui.restoreDialog.close();};
   ui.confirmRestoreButton.onclick=confirmRestore;
